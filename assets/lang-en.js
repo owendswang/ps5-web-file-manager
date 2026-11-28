@@ -12,6 +12,7 @@ window.WFM_LANG = {
   err_ntfs_unsupported: "This NTFS version or file feature is not supported (for example encryption or a reparse point).",
   err_ntfs_unclean: "Cannot safely mount NTFS.\n{recovery}",
   err_ntfs_disconnected: "The NTFS USB partition is unavailable or was disconnected. Refresh the storage list.",
+  err_ntfs_sync_failed: "Could not flush writes to the NTFS drive. The operation may be incomplete.",
   smbLocalOperation: "This operation requires system-mounted storage. Copy the files from NTFS or remote storage to internal storage or a supported USB directory first",
   appTitle: "PS5 Web File Manager",
   copy: "Copy",

@@ -38,7 +38,7 @@ let uploadXhr = null;
 let uploadTerminalAbort = false;
 let L = {};
 
-const APP_VERSION = "v1.15";
+const APP_VERSION = "v1.16";
 // Keep the existing storage prefix so saved passwords remain readable.
 const REMOTE_PASSWORD_KEY = "ps5-web-file-mgr:smb-password:";
 const remotePasswords = {};
@@ -2786,17 +2786,6 @@ async function pollTasksOnce() {
     const completion = data.completion;
     if (lastCompletionId === null) {
       lastCompletionId = completion ? completion.id : 0;
-    } else if (completion && completion.id !== lastCompletionId) {
-      lastCompletionId = completion.id;
-      alert(t(completion.op === "extract" ? "extractComplete" :
-        completion.file_count ? "transferCompleteFiles" : "transferComplete", {
-        label: opLabel(completion.op),
-        name: taskSubject(completion),
-        duration: formatDuration(Number(completion.elapsed || 0)),
-        size: formatBytes(completion.total, true),
-        count: completion.file_count,
-        archives: completion.src_count
-      }));
     }
     const wasBusy = busy;
     const wasTaskBusy = Boolean(trackedTask || pendingOverlayText ||
@@ -2842,6 +2831,20 @@ async function pollTasksOnce() {
     if (shouldRefresh) {
       clearSelection(false);
       if (!await load(taskRefreshPath || cwd, false) && !loadingPath) await refreshSpaces();
+    }
+    if (completion && completion.id !== lastCompletionId && !busy && overlayEl.hidden) {
+      if (!document.hidden) await nextPaint();
+      if (busy || !overlayEl.hidden) return;
+      lastCompletionId = completion.id;
+      alert(t(completion.op === "extract" ? "extractComplete" :
+        completion.file_count ? "transferCompleteFiles" : "transferComplete", {
+        label: opLabel(completion.op),
+        name: taskSubject(completion),
+        duration: formatDuration(Number(completion.elapsed || 0)),
+        size: formatBytes(completion.total, true),
+        count: completion.file_count,
+        archives: completion.src_count
+      }));
     }
   } catch (err) {
     const message = t("tasksPollFailed", { error: err.message });

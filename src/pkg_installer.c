@@ -15,7 +15,7 @@
 #include "path_util.h"
 #include "vfs.h"
 
-/* Keep source URLs available across asynchronous requests without pinning the file. */
+/* The installer may reopen an accepted source later, without keeping a file open. */
 typedef struct pkg_install_source {
   char name[64];
   struct stat original;
@@ -208,6 +208,10 @@ pkg_installer_install(const char *path) {
   result = initialize_locked();
   if(!result) result = sceAppInstUtilInstallByPackage(&metadata, &pkg_info, &playgo_info);
   pthread_mutex_unlock(&installer_lock);
+#if WFM_DEBUG
+  fprintf(stderr, "PKG install submission content_id=%s status=0x%08X\n",
+          metadata.content_id, (unsigned int)result);
+#endif
   if(result && source) {
     pthread_mutex_lock(&sources_lock);
     pkg_install_source_t **link = &sources;

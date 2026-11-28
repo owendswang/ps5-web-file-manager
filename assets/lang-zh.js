@@ -12,6 +12,7 @@ window.WFM_LANG = {
   err_ntfs_unsupported: "不支持此 NTFS 版本或文件特性（例如加密文件、重解析点）。",
   err_ntfs_unclean: "NTFS 分区无法安全挂载。\n{recovery}",
   err_ntfs_disconnected: "NTFS USB 分区不可用或已断开，请刷新存储列表。",
+  err_ntfs_sync_failed: "无法将写入同步到 NTFS 磁盘，操作可能未完成。",
   smbLocalOperation: "此操作需要系统已挂载的存储，请先将 NTFS 或远程文件复制到内部存储或受支持的 USB 目录",
   appTitle: "PS5 Web File Manager",
   copy: "复制",

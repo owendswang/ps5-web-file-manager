@@ -17,12 +17,19 @@
 #include "pkg_installer.h"
 #include "pkg_info.h"
 #include "transfer.h"
+#if WFM_DEBUG
+#include "ntfs.h"
+#endif
 
 typedef struct file_stream {
   int fd;
   uint64_t start, size, file_size;
   transfer_reader_t *reader;
   int reader_initialized;
+#if WFM_DEBUG
+  int trace_pkg;
+  uint64_t bytes_produced;
+#endif
 } file_stream_t;
 
 static ssize_t
@@ -35,6 +42,24 @@ file_read(void *cls, uint64_t pos, char *buf, size_t max) {
     stream->reader_initialized = 1;
   }
   ssize_t len = transfer_read_at(stream->reader, stream->fd, buf, max, stream->start + pos);
+#if WFM_DEBUG
+  if(stream->trace_pkg) {
+    if(len <= 0) {
+      int error = len < 0 ? errno : EIO;
+      fprintf(stderr, "NTFS PKG HTTP fd=%d read failed at %llu: errno=%d (%s)\n",
+              stream->fd, (unsigned long long)(stream->start + pos), error, strerror(error));
+      errno = error;
+    } else if(pos + (uint64_t)len > stream->bytes_produced) {
+      const uint64_t interval = 4ULL * 1024 * 1024 * 1024;
+      uint64_t previous = stream->bytes_produced;
+      stream->bytes_produced = pos + (uint64_t)len;
+      if(previous / interval != stream->bytes_produced / interval)
+        fprintf(stderr, "NTFS PKG HTTP fd=%d produced %llu/%llu bytes from offset %llu\n",
+                stream->fd, (unsigned long long)stream->bytes_produced,
+                (unsigned long long)stream->size, (unsigned long long)stream->start);
+    }
+  }
+#endif
   return len <= 0 ? MHD_CONTENT_READER_END_WITH_ERROR : len;
 }
 
@@ -42,6 +67,12 @@ static void
 file_close(void *cls) {
   file_stream_t *stream = cls;
   transfer_reader_close(stream->reader);
+#if WFM_DEBUG
+  if(stream->trace_pkg)
+    fprintf(stderr, "NTFS PKG HTTP fd=%d closed after %llu/%llu bytes from offset %llu\n",
+            stream->fd, (unsigned long long)stream->bytes_produced,
+            (unsigned long long)stream->size, (unsigned long long)stream->start);
+#endif
   close(stream->fd);
   free(stream);
 }
@@ -114,6 +145,13 @@ file_response_open(struct MHD_Connection *conn, const char *path, int fd,
   }
   *stream = (file_stream_t){.fd = fd, .start = start, .size = length,
     .file_size = (uint64_t)st.st_size};
+#if WFM_DEBUG
+  stream->trace_pkg = known && usbntfs_fd(fd);
+  if(stream->trace_pkg)
+    fprintf(stderr, "NTFS PKG HTTP fd=%d opened start=%llu length=%llu file=%llu\n", fd,
+            (unsigned long long)start, (unsigned long long)length,
+            (unsigned long long)stream->file_size);
+#endif
   size_t buffer_size = transfer_use_pipeline(stream->file_size) ? TRANSFER_HTTP_BUFFER_SIZE : 512 * 1024;
   if(length < buffer_size) buffer_size = length ? (size_t)length : 1;
   resp = MHD_create_response_from_callback(length, buffer_size, file_read, stream, file_close);
@@ -154,6 +192,13 @@ filemgr_pkg_source_request(struct MHD_Connection *conn, const char *url, const c
   const char *name = url + strlen("/pkg-source/");
   struct stat st;
   int fd = pkg_installer_source_open(name, &st);
+#if WFM_DEBUG
+  if(fd < 0) {
+    int error = errno;
+    fprintf(stderr, "PKG HTTP source open failed: errno=%d (%s)\n", error, strerror(error));
+    errno = error;
+  }
+#endif
   if(fd >= 0 && !strcmp(strrchr(name, '.'), ".png")) {
     enum MHD_Result ret = pkg_icon_response_fd(conn, fd);
     close(fd);

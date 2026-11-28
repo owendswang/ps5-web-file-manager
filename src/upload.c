@@ -60,8 +60,17 @@ upload_error_message(upload_context_t *ctx) {
 
 static int
 upload_write(upload_context_t *ctx, const char *data, size_t size) {
-  return transfer_write_all(ctx->task, ctx->fd, ctx->target, data, size,
-                            &ctx->written) ? errno : 0;
+#if WFM_DEBUG
+  const unsigned long long interval = 8ULL * 1024 * 1024 * 1024;
+  unsigned long long before = ctx->written;
+#endif
+  int error = transfer_write_all(ctx->task, ctx->fd, ctx->target, data, size,
+                                 &ctx->written) ? errno : 0;
+#if WFM_DEBUG
+  if(!error && usbntfs_fd(ctx->fd) && before / interval != ctx->written / interval)
+    fprintf(stderr, "NTFS upload wrote %llu/%llu bytes\n", ctx->written, ctx->expected);
+#endif
+  return error;
 }
 
 static void *
@@ -607,6 +616,10 @@ filemgr_upload_finish(struct MHD_Connection *conn, void *upload_ctx) {
     ctx->error = errno;
     goto done;
   }
+#if WFM_DEBUG
+  if(usbntfs_path(ctx->target))
+    fprintf(stderr, "NTFS upload committed %llu bytes to %s\n", ctx->written, ctx->target);
+#endif
   if(ctx->task) {
     pthread_mutex_lock(&g_tasks_lock);
     ctx->task->upload_completed++;

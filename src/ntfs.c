@@ -47,6 +47,9 @@ typedef struct {
   int write_checked;
   uint64_t free_bytes, total_bytes;
   int space_known;
+#if WFM_DEBUG
+  int io_error_logged;
+#endif
   time_t used;
   off_t position;
   ntfs_volume *volume;
@@ -99,6 +102,9 @@ static void forget_volume_state(usb_volume_t *v) {
   v->space_known=0;
   v->write_checked=0;
   v->read_only_code=NULL;
+#if WFM_DEBUG
+  v->io_error_logged=0;
+#endif
 }
 
 static void remember_capacity(usb_volume_t *v) {
@@ -112,7 +118,13 @@ static void remember_capacity(usb_volume_t *v) {
 static void close_volume(usb_volume_t *v) {
   if(!v->volume)return;
   if(v->present)remember_capacity(v);
-  ntfs_umount(v->volume,FALSE);
+  int result=ntfs_umount(v->volume,FALSE);
+#if WFM_DEBUG
+  if(result)fprintf(stderr,"NTFS %s close %s failed: %s\n",v->root,v->device,strerror(errno));
+  else fprintf(stderr,"NTFS %s closed %s\n",v->root,v->device);
+#else
+  (void)result;
+#endif
   v->volume=NULL;
 }
 
@@ -128,6 +140,19 @@ void usbntfs_reap_idle(void) {
 
 /* Native USB devices require aligned offsets and lengths. All I/O is bounded
    to the selected partition, including read/modify/write of partial sectors. */
+#if WFM_DEBUG
+static void log_device_error(usb_volume_t *v,const char *op,uint64_t offset,size_t length) {
+  if(v->io_error_logged)return;
+  int error=errno;
+  v->io_error_logged=1;
+  fprintf(stderr,"NTFS %s %s %s offset=%llu size=%zu errno=%d (%s)\n",
+          v->root,v->device,op,(unsigned long long)offset,length,error,strerror(error));
+  errno=error;
+}
+#else
+#define log_device_error(v, op, offset, length) ((void)0)
+#endif
+
 static ssize_t device_io(usb_volume_t *v, void *buffer, size_t count, uint64_t at, int writing) {
   if(at>v->length || count>v->length-at) { errno=EINVAL; return -1; }
   unsigned char *data=buffer;
@@ -143,12 +168,20 @@ static ssize_t device_io(usb_volume_t *v, void *buffer, size_t count, uint64_t a
     ssize_t got;
     if(!writing || skip || n!=aligned) {
       do { got=pread(v->fd,bounce,aligned,(off_t)(absolute-skip)); } while(got<0 && errno==EINTR);
-      if(got!=(ssize_t)aligned) { if(got>=0)errno=EIO; free(bounce); return -1; }
+      if(got!=(ssize_t)aligned) {
+        if(got>=0)errno=EIO;
+        log_device_error(v,"pread",absolute-skip,aligned);
+        free(bounce); return -1;
+      }
     }
     if(writing) {
       memcpy((char *)bounce+skip,data+done,n);
       do { got=pwrite(v->fd,bounce,aligned,(off_t)(absolute-skip)); } while(got<0 && errno==EINTR);
-      if(got!=(ssize_t)aligned) { if(got>=0)errno=EIO; free(bounce); return -1; }
+      if(got!=(ssize_t)aligned) {
+        if(got>=0)errno=EIO;
+        log_device_error(v,"pwrite",absolute-skip,aligned);
+        free(bounce); return -1;
+      }
     } else memcpy(data+done,(char *)bounce+skip,n);
     done+=n;
   }
@@ -201,9 +234,36 @@ static s64 dev_write(struct ntfs_device *d,const void *b,s64 n) {
 static int dev_sync(struct ntfs_device *d) {
   usb_volume_t *v=d->d_private;
   if(NDevReadOnly(d) || !NDevDirty(d))return 0;
-  if(fsync(v->fd))return -1;
+  int result;
+  do { result=fsync(v->fd); } while(result && errno==EINTR);
+  if(result) {
+    log_device_error(v,"fsync",0,0);
+    return -1;
+  }
+#ifndef __linux__
+  /* /dev/daN is a raw disk. Explicitly flush the USB device's write cache. */
+  do { result=ioctl(v->fd,DIOCGFLUSH,NULL); } while(result && errno==EINTR);
+  if(result) {
+    log_device_error(v,"DIOCGFLUSH",0,0);
+    return -1;
+  }
+#endif
   NDevClearDirty(d);
+#if WFM_DEBUG
+  fprintf(stderr,"NTFS %s device cache synced\n",v->root);
+#endif
   return 0;
+}
+
+static int sync_volume(usb_volume_t *v) {
+  ntfs_volume *vol=v->volume;
+  ntfs_inode *metadata[]={vol->vol_ni,vol->lcnbmp_ni,vol->mft_ni,vol->mftmirr_ni};
+  for(size_t i=0;i<sizeof(metadata)/sizeof(*metadata);i++) {
+    ntfs_inode *ni=metadata[i];
+    if(ni && (NInoDirty(ni) || NInoAttrListDirty(ni)) && ntfs_inode_sync(ni))
+      return fail("ntfs_sync_failed",errno);
+  }
+  return dev_sync(vol->dev) ? fail("ntfs_sync_failed",errno) : 0;
 }
 static int dev_stat(struct ntfs_device *d,struct stat *st) {
   usb_volume_t *v=d->d_private;
@@ -351,6 +411,9 @@ static void check_device(const char *path,unsigned disk,int force) {
     if(v->disk!=disk)continue;
     if(v->refs)busy=1;
     if(changed) {
+#if WFM_DEBUG
+      if(v->present)fprintf(stderr,"NTFS %s changed %s refs=%d\n",v->root,path,v->refs);
+#endif
       v->present=0;
       if(!v->refs)close_volume(v);
       forget_volume_state(v);
@@ -465,6 +528,10 @@ static usb_volume_t *get_volume(const char *path,const char **relative) {
   ntfs_create_lru_caches(v->volume);
   NVolSetCompression(v->volume);
   ntfs_set_shown_files(v->volume,FALSE,TRUE,FALSE);
+#if WFM_DEBUG
+  fprintf(stderr,"NTFS %s opened %s mode=%s flags=%#x\n",v->root,v->device,
+          v->read_only_code ? v->read_only_code : "rw",(unsigned)v->volume->flags);
+#endif
   return v;
 }
 static ntfs_inode *lookup(usb_volume_t *v,const char *relative,int writing) {
@@ -473,7 +540,7 @@ static ntfs_inode *lookup(usb_volume_t *v,const char *relative,int writing) {
   if(!ni)return NULL;
   if((ni->flags&(FILE_ATTR_REPARSE_POINT|FILE_ATTR_ENCRYPTED)) ||
      (writing && ni->mft_no<FILE_first_user)) {
-    ntfs_inode_close(ni); fail("ntfs_unsupported",EOPNOTSUPP); return NULL;
+    ntfs_inode_close_final(ni); fail("ntfs_unsupported",EOPNOTSUPP); return NULL;
   }
   return ni;
 }
@@ -498,7 +565,7 @@ static int stat_path(const char *path,struct stat *st,int writing) {
   int result=-1;
   if(ni) {
     if(st)inode_stat(v,ni,st);
-    result=ntfs_inode_close(ni);
+    result=ntfs_inode_close_final(ni);
     if(!result && writing)result=require_writable(v);
   }
   pthread_mutex_unlock(&lock); return result;
@@ -577,7 +644,11 @@ usbntfs_dir_t *usbntfs_opendir(const char *path) {
         }
       }
     }
-    int error=errno; ntfs_inode_close(ni); errno=error;
+    int error=errno;
+    if(ntfs_inode_close_final(ni) && dir) {
+      error=errno; usbntfs_closedir(dir); dir=NULL;
+    }
+    errno=error;
   }
   pthread_mutex_unlock(&lock); return dir;
 }
@@ -599,7 +670,7 @@ static ntfs_inode *parent_inode(usb_volume_t *v,const char *rel,ntfschar **name,
   if(*length<=0 || *length>255) { errno=EINVAL; return NULL; }
   if(ntfs_forbidden_names(v->volume,*name,*length,TRUE)) { errno=EINVAL; return NULL; }
   ntfs_inode *ni=lookup(v,parent,0);
-  if(ni && ni->mft_no==FILE_Extend) { ntfs_inode_close(ni); errno=EPERM; return NULL; }
+  if(ni && ni->mft_no==FILE_Extend) { ntfs_inode_close_final(ni); errno=EPERM; return NULL; }
   return ni;
 }
 /* Look up the UTF-16 name in the directory index using the volume's upcase table.
@@ -628,7 +699,13 @@ static ntfs_inode *create_inode(usb_volume_t *v,const char *rel,int directory) {
   if(parent) {
     if(!check_new_name(parent,name,len,NULL))
       ni=ntfs_create(parent,const_cpu_to_le32(0),name,(u8)len,directory?S_IFDIR:S_IFREG);
-    int error=errno; if(ntfs_inode_close(parent) && ni) { ntfs_inode_close(ni); ni=NULL; error=errno; } errno=error;
+    int error=errno;
+    if(ntfs_inode_close_final(parent) && ni) {
+      error=errno;
+      ntfs_inode_close_final(ni);
+      ni=NULL;
+    }
+    errno=error;
   }
   free(name); return ni;
 }
@@ -642,14 +719,14 @@ int usbntfs_open(const char *path,int flags) {
   if(!v)goto done;
   int writing=(flags&O_ACCMODE)!=O_RDONLY || (flags&(O_CREAT|O_TRUNC));
   ntfs_inode *ni=lookup(v,rel,writing);
-  if(ni && (flags&O_CREAT) && (flags&O_EXCL)) { ntfs_inode_close(ni); errno=EEXIST; goto done; }
+  if(ni && (flags&O_CREAT) && (flags&O_EXCL)) { ntfs_inode_close_final(ni); errno=EEXIST; goto done; }
   if(!ni && errno==ENOENT && (flags&O_CREAT))ni=create_inode(v,rel,0);
   if(!ni)goto done;
-  if(writing && inode_busy(v,ni->mft_no)) { ntfs_inode_close(ni); errno=EBUSY; goto done; }
-  if(ni->mrec->flags&MFT_RECORD_IS_DIRECTORY) { ntfs_inode_close(ni); errno=EISDIR; goto done; }
+  if(writing && inode_busy(v,ni->mft_no)) { ntfs_inode_close_final(ni); errno=EBUSY; goto done; }
+  if(ni->mrec->flags&MFT_RECORD_IS_DIRECTORY) { ntfs_inode_close_final(ni); errno=EISDIR; goto done; }
   ntfs_attr *data=ntfs_attr_open(ni,AT_DATA,AT_UNNAMED,0);
   if(!data || ((flags&O_TRUNC) && ntfs_attr_truncate(data,0))) {
-    int error=errno; if(data)ntfs_attr_close(data); ntfs_inode_close(ni); errno=error; goto done;
+    int error=errno; if(data)ntfs_attr_close(data); ntfs_inode_close_final(ni); errno=error; goto done;
   }
   files[i]=(usb_file_t){v,ni,data,(flags&O_APPEND)?data->data_size:0,flags};
   v->refs++; result=NTFS_FD_BASE+(int)i;
@@ -669,7 +746,7 @@ int usbntfs_close(int fd) {
   pthread_mutex_lock(&lock);
   usb_file_t *f=file_for(fd); int result=-1;
   if(f) {
-    ntfs_attr_close(f->data); result=ntfs_inode_close(f->inode);
+    ntfs_attr_close(f->data); result=ntfs_inode_close_final(f->inode);
     if(!result)result=dev_sync(f->volume->volume->dev);
     f->volume->used=time(NULL);
     f->volume->refs--; memset(f,0,sizeof(*f));
@@ -686,7 +763,8 @@ static ssize_t file_io(int fd,void *data,size_t size,off_t offset,int writing) {
   pthread_mutex_lock(&lock);
   usb_file_t *f=file_for(fd); ssize_t result=-1;
   if(f) {
-    if((writing && (f->flags&O_ACCMODE)==O_RDONLY) || (!writing && (f->flags&O_ACCMODE)==O_WRONLY))errno=EBADF;
+    if(!f->volume->present)fail("ntfs_disconnected",ENODEV);
+    else if((writing && (f->flags&O_ACCMODE)==O_RDONLY) || (!writing && (f->flags&O_ACCMODE)==O_WRONLY))errno=EBADF;
     else {
       off_t at=offset<0?f->position:offset;
       if(writing && (f->flags&O_APPEND))at=f->data->data_size;
@@ -717,27 +795,29 @@ int usbntfs_sync(int fd) {
   pthread_mutex_lock(&lock);
   usb_file_t *f=file_for(fd);
   int result=f?ntfs_inode_sync(f->inode):-1;
-  if(!result)result=dev_sync(f->volume->volume->dev);
+  if(!result)result=sync_volume(f->volume);
   pthread_mutex_unlock(&lock); return result;
 }
 int usbntfs_mkdir(const char *path) {
   pthread_mutex_lock(&lock);
   const char *rel; usb_volume_t *v=get_volume(path,&rel);
   ntfs_inode *ni=v?create_inode(v,rel,1):NULL;
-  int result=ni?ntfs_inode_close(ni):-1;
+  int result=ni?ntfs_inode_close_final(ni):-1;
   pthread_mutex_unlock(&lock); return result;
 }
 static int remove_inode(usb_volume_t *v,const char *rel,int directory) {
   ntfs_inode *ni=lookup(v,rel,1); if(!ni)return -1;
-  if(inode_busy(v,ni->mft_no)) { ntfs_inode_close(ni); errno=EBUSY; return -1; }
+  if(inode_busy(v,ni->mft_no)) { ntfs_inode_close_final(ni); errno=EBUSY; return -1; }
   int is_dir=!!(ni->mrec->flags&MFT_RECORD_IS_DIRECTORY);
   if(directory!=is_dir || (is_dir && le16_to_cpu(ni->mrec->link_count)==1 && ntfs_check_empty_dir(ni))) {
     int error=directory!=is_dir?(is_dir?EISDIR:ENOTDIR):errno;
-    ntfs_inode_close(ni); errno=error; return -1;
+    ntfs_inode_close_final(ni); errno=error; return -1;
   }
   ntfschar *name=NULL; int len;
   ntfs_inode *parent=parent_inode(v,rel,&name,&len);
-  if(!parent) { ntfs_inode_close(ni); free(name); return -1; }
+  if(!parent) {
+    int error=errno; ntfs_inode_close_final(ni); free(name); errno=error; return -1;
+  }
   int result=ntfs_delete(v->volume,rel,ni,parent,name,(u8)len);
   free(name); return result;
 }
@@ -760,8 +840,8 @@ static int link_inode(usb_volume_t *v,const char *source,const char *target,int 
       result=ntfs_link(ni,parent,name,(u8)len);
   }
   int error=errno;
-  if(parent && ntfs_inode_close(parent) && !result) { result=-1; error=errno; }
-  if(ntfs_inode_close(ni) && !result) { result=-1; error=errno; }
+  if(parent && ntfs_inode_close_final(parent) && !result) { result=-1; error=errno; }
+  if(ntfs_inode_close_final(ni) && !result) { result=-1; error=errno; }
   free(name); errno=error; return result;
 }
 int usbntfs_rename(const char *source,const char *target) {
@@ -772,27 +852,28 @@ int usbntfs_rename(const char *source,const char *target) {
   if(!a || !b)goto done;
   if(a!=b) { errno=EXDEV; goto done; }
   ntfs_inode *ni=lookup(a,src,1); if(!ni)goto done;
-  if(inode_busy(a,ni->mft_no)) { ntfs_inode_close(ni); errno=EBUSY; goto done; }
+  if(inode_busy(a,ni->mft_no)) { ntfs_inode_close_final(ni); errno=EBUSY; goto done; }
   int directory=!!(ni->mrec->flags&MFT_RECORD_IS_DIRECTORY);
-  uint64_t inode=ni->mft_no; ntfs_inode_close(ni);
+  uint64_t inode=ni->mft_no;
+  if(ntfs_inode_close_final(ni))goto done;
   if(directory && !strncmp(dst,src,strlen(src)) && dst[strlen(src)]=='/') { errno=EINVAL; goto done; }
   ni=ntfs_pathname_to_inode(a->volume,NULL,dst);
   char backup[PATH_MAX]={0};
   if(ni) {
-    if(inode_busy(a,ni->mft_no)) { ntfs_inode_close(ni); errno=EBUSY; goto done; }
+    if(inode_busy(a,ni->mft_no)) { ntfs_inode_close_final(ni); errno=EBUSY; goto done; }
     int target_dir=!!(ni->mrec->flags&MFT_RECORD_IS_DIRECTORY);
-    if(ni->mft_no==inode) { ntfs_inode_close(ni); result=0; goto done; }
+    if(ni->mft_no==inode) { result=ntfs_inode_close_final(ni); goto done; }
     if(directory!=target_dir || (target_dir && ntfs_check_empty_dir(ni))) {
       int error=directory!=target_dir?(target_dir?EISDIR:ENOTDIR):errno;
-      ntfs_inode_close(ni); errno=error; goto done;
+      ntfs_inode_close_final(ni); errno=error; goto done;
     }
-    ntfs_inode_close(ni);
+    if(ntfs_inode_close_final(ni))goto done;
     static unsigned sequence;
     char parent[PATH_MAX], name[32];
     snprintf(name,sizeof(name),".wfm-ntfs-%u",++sequence);
     if(path_dirname(dst,parent,sizeof(parent)) || path_join(backup,sizeof(backup),parent,name))goto done;
     ni=ntfs_pathname_to_inode(a->volume,NULL,backup);
-    if(ni) { ntfs_inode_close(ni); errno=EEXIST; goto done; }
+    if(ni) { ntfs_inode_close_final(ni); errno=EEXIST; goto done; }
     if(errno!=ENOENT || link_inode(a,dst,backup,1))goto done;
     if(remove_inode(a,dst,directory))goto done;
   } else if(errno!=ENOENT)goto done;
@@ -802,8 +883,8 @@ int usbntfs_rename(const char *source,const char *target) {
   if(remove_inode(a,src,directory)) {
     int error=errno; remove_inode(a,dst,directory); errno=error; goto restore;
   }
-  result=0;
-  if(backup[0] && remove_inode(a,backup,directory))result=-1;
+  if(backup[0] && remove_inode(a,backup,directory))goto done;
+  result=sync_volume(a);
   goto done;
 restore: {
     int error=errno;
@@ -822,7 +903,7 @@ static void usbntfs_shutdown(void) {
   for(size_t i=0;i<NTFS_FILES;i++) {
     usb_file_t *f=&files[i];
     if(!f->inode)continue;
-    ntfs_attr_close(f->data); ntfs_inode_close(f->inode); f->volume->refs--;
+    ntfs_attr_close(f->data); ntfs_inode_close_final(f->inode); f->volume->refs--;
     memset(f,0,sizeof(*f));
   }
   for(size_t i=0;i<volume_count;i++) {
