@@ -420,6 +420,7 @@ static int
 copy_file(file_task_t *task, const char *src, const char *dst) {
   char *buf = NULL;
   transfer_reader_t *reader = NULL;
+  transfer_reopen_t reopen;
   struct stat st;
   size_t buffer_size = TRANSFER_READ_BUFFER_SIZE;
   char temp[PATH_MAX] = {0};
@@ -442,6 +443,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   }
   if(fstat(in, &st)) goto done;
   wfm_set_transfer_size(out, (uint64_t)st.st_size);
+  transfer_reopen_init(&reopen, temp);
   reader = transfer_reader_start(in, 0, (uint64_t)st.st_size, task);
   if(!reader) {
     if((uint64_t)st.st_size < buffer_size) buffer_size = st.st_size ? (size_t)st.st_size : 1;
@@ -454,6 +456,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     if(n <= 0) break;
     if(transfer_write_all(task, out, dst, data, (size_t)n, NULL)) goto done;
     if(reader) transfer_reader_advance(reader, (size_t)n);
+    transfer_reopen_tick(&reopen);
   }
   if(n < 0) {
     goto done;
