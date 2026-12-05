@@ -35,3 +35,14 @@ int transfer_write_all(struct file_task *task, int fd, const char *target,
                        unsigned long long *written);
 void transfer_socket_option(int fd, int level, int option, int value,
                            const char *label, const char *name);
+
+/* On PS5 USB drives (exFAT), a long write can fall to ~30 MiB/s and stay there
+ * until something opens the file again (an FTP listing does it). Opening and
+ * closing the file being written once a second keeps the transfer at full
+ * speed. Only native /mnt/usb* paths are touched; the others are left alone. */
+typedef struct transfer_reopen {
+  const char *path;
+  uint64_t last_ms;
+} transfer_reopen_t;
+void transfer_reopen_init(transfer_reopen_t *reopen, const char *path);
+void transfer_reopen_tick(transfer_reopen_t *reopen);

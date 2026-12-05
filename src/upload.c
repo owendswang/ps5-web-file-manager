@@ -36,6 +36,7 @@ typedef struct upload_context {
   pthread_cond_t writer_cond;
   char temp[PATH_MAX];
   char target[PATH_MAX];
+  transfer_reopen_t reopen;
   unsigned long long expected;
   unsigned long long written;
   int failed;
@@ -60,8 +61,10 @@ upload_error_message(upload_context_t *ctx) {
 
 static int
 upload_write(upload_context_t *ctx, const char *data, size_t size) {
-  return transfer_write_all(ctx->task, ctx->fd, ctx->target, data, size,
-                            &ctx->written) ? errno : 0;
+  if(transfer_write_all(ctx->task, ctx->fd, ctx->target, data, size, &ctx->written))
+    return errno;
+  transfer_reopen_tick(&ctx->reopen);
+  return 0;
 }
 
 static void *
@@ -497,6 +500,7 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     ctx->error = errno;
     goto fail;
   }
+  transfer_reopen_init(&ctx->reopen, ctx->temp);
   ctx->stage = "allocating upload buffer";
   if(size_text) wfm_set_transfer_size(ctx->fd, ctx->expected);
   if(!(ctx->buffer = malloc(UPLOAD_BUFFER_SIZE))) {

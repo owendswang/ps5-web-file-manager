@@ -1,5 +1,6 @@
 #include "transfer.h"
 #include "filemgr_internal.h"
+#include "ntfs.h"
 #include "vfs.h"
 
 #include <errno.h>
@@ -7,8 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 
 #define TRANSFER_READ_SLOTS 3
+#define TRANSFER_REOPEN_INTERVAL_MS 1000
 
 struct transfer_reader {
   int fd, stop, done, error, started;
@@ -181,6 +184,31 @@ int transfer_write_all(file_task_t *task, int fd, const char *target,
     if(task) task_update(task, TASK_RUNNING, target, (unsigned long long)n, NULL);
   }
   return 0;
+}
+
+static uint64_t
+transfer_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+void
+transfer_reopen_init(transfer_reopen_t *reopen, const char *path) {
+  reopen->path = path && !strncmp(path, "/mnt/usb", 8) && !usbntfs_path(path) ? path : NULL;
+  reopen->last_ms = transfer_now_ms();
+}
+
+void
+transfer_reopen_tick(transfer_reopen_t *reopen) {
+  if(!reopen->path) return;
+  uint64_t now = transfer_now_ms();
+  if(now - reopen->last_ms < TRANSFER_REOPEN_INTERVAL_MS) return;
+  reopen->last_ms = now;
+  int saved_errno = errno;
+  int fd = open(reopen->path, O_RDONLY);
+  if(fd >= 0) close(fd);
+  errno = saved_errno;
 }
 
 void transfer_socket_option(int fd, int level, int option, int value,
