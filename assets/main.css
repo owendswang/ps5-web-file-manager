@@ -273,6 +273,8 @@ body {
 }
 
 .toolbar {
+  position: relative;
+  z-index: 2;
   flex: 0 0 auto;
   height: auto;
   min-height: 84px;
@@ -280,6 +282,8 @@ body {
   padding: 15px 18px 0;
   background: #15191e;
   border-bottom: 1px solid #2d343d;
+  /* Cover rounding gaps above the sticky table header at fractional zoom. */
+  box-shadow: 0 1px #171c22;
   overflow: visible;
 }
 

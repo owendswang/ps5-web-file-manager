@@ -2146,7 +2146,10 @@ function hoverRow(row) {
   if (hoveredRow === row) return;
   clearHoverPath();
   hoveredRow = row;
-  if (hoveredRow) hoveredRow.classList.add("hovered");
+  if (hoveredRow) {
+    fillRowTools(hoveredRow);
+    hoveredRow.classList.add("hovered");
+  }
 }
 
 function clearHoverPath() {
@@ -2226,6 +2229,30 @@ function clearSelection(updateVisibleRows) {
 }
 
 const FILE_ACTIONS = { download: actionDownload, copy: actionCopy, move: actionMove, rename: actionRename, delete: actionDelete, favorite: actionFavorite };
+const ROW_ACTIONS = Object.keys(FILE_ACTIONS).filter(op => op !== "download" || !isPlayStationBrowser());
+const touchRowTools = window.matchMedia("(min-width: 641px) and (hover: none)");
+
+function fillRowTools(row) {
+  const tools = row.querySelector(".row-tools");
+  if (tools.firstChild) return;
+  const name = row.querySelector(".name-text").textContent;
+  const locked = backgroundInteractionLocked();
+  for (const op of ROW_ACTIONS) {
+    if (op === "favorite" && row.dataset.type !== "d") continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "row-tool";
+    button.dataset.action = op;
+    button.disabled = locked;
+    button.title = t(op);
+    button.setAttribute("aria-label", button.title + ": " + name);
+    const icon = document.createElement("img");
+    icon.src = "/icon-" + op + ".png";
+    icon.alt = "";
+    button.appendChild(icon);
+    tools.appendChild(button);
+  }
+}
 
 function runRowAction(item, action) {
   if (backgroundInteractionLocked()) return;
@@ -2243,7 +2270,6 @@ function render() {
   hoveredRow = null;
   const visible = visibleEntries();
   const fragment = document.createDocumentFragment();
-  const actions = Object.keys(FILE_ACTIONS).filter(op => op !== "download" || !isPlayStationBrowser());
 
   for (const item of visible) {
     const tr = document.createElement("tr");
@@ -2288,20 +2314,6 @@ function render() {
     nameCell.appendChild(nameBtn);
     const tools = document.createElement("span");
     tools.className = "row-tools";
-    for (const op of actions) {
-      if (op === "favorite" && item.type !== "d") continue;
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "row-tool";
-      button.dataset.action = op;
-      button.title = t(op);
-      button.setAttribute("aria-label", t(op) + ": " + displayName(item));
-      const icon = document.createElement("img");
-      icon.src = "/icon-" + op + ".png";
-      icon.alt = "";
-      button.appendChild(icon);
-      tools.appendChild(button);
-    }
     nameCell.appendChild(tools);
     nameTd.appendChild(nameCell);
 
@@ -2333,6 +2345,7 @@ function render() {
       classCell("time-col", formatTime(item.mtime)),
       modeTd
     );
+    if (touchRowTools.matches) fillRowTools(tr);
     fragment.appendChild(tr);
   }
   filesEl.innerHTML = "";
@@ -2400,7 +2413,9 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
     savePath(cwd);
     if (historyMode === "seed") seedHistoryPath(cwd);
     else if (historyMode) writeHistoryPath(cwd, historyMode === "replace");
-    entries = data.entries.sort(compareEntries);
+    entries = data.entries;
+    for (const item of entries) item.displayName = decodeFsText(item.name);
+    entries.sort(compareEntries);
     selected.clear();
     focusedPath = null;
     render();
@@ -2825,7 +2840,7 @@ async function pollTasksOnce() {
     }
     if (taskBecameIdle && !fileTasks.length) shouldRefresh = true;
     if (completedDownload && downloadQueue.length && !trackedTask) {
-      await startDownload(downloadQueue.shift());
+      await startDownload([downloadQueue.shift()]);
       return;
     }
     if (shouldRefresh) {
@@ -2898,12 +2913,13 @@ async function actionDownload() {
   if (busy || loadingPath || selected.size === 0) return;
   const items = selectedEntries();
   if (!items.length) return;
-  downloadQueue = items.slice(1);
-  await startDownload(items[0]);
+  const archive = items.length > 1 && confirm(t("downloadAsTar"));
+  downloadQueue = archive ? [] : items.slice(1);
+  await startDownload(archive ? items : [items[0]]);
   await pollTasks();
 }
 
-async function startDownload(item) {
+async function startDownload(items) {
   const label = t("download");
   try {
     localActionBusy = true;
@@ -2911,7 +2927,7 @@ async function startDownload(item) {
     taskRefreshPath = cwd;
     setStatus(t("actionBusy", { label }));
     const data = await apiForm("/api/download/prepare", {
-      paths: item.path
+      paths: items.map(item => item.path).join("\n")
     });
     trackTask(data.task_id, "download", false);
     if (downloadFrame) downloadFrame.parentNode.removeChild(downloadFrame);
@@ -2919,7 +2935,7 @@ async function startDownload(item) {
     downloadFrame.hidden = true;
     downloadFrame.src = "/api/download?id=" + encodeURIComponent(data.task_id);
     document.body.appendChild(downloadFrame);
-    setStatus(t("downloadStarted", { name: displayName(item) }));
+    setStatus(t("downloadStarted", { name: itemTitle(items) }));
   } catch (err) {
     downloadQueue = [];
     setBusy(false);
@@ -3447,9 +3463,16 @@ document.querySelector(".shell").addEventListener("click", event => {
   event.preventDefault();
   event.stopPropagation();
 }, true);
+touchRowTools.addListener(event => {
+  if (!event.matches) return;
+  for (const row of filesEl.rows) fillRowTools(row);
+});
 filesEl.addEventListener("focusin", event => {
   const row = findRowFromTarget(event.target);
-  if (row) focusPath(row.dataset.path);
+  if (row) {
+    fillRowTools(row);
+    focusPath(row.dataset.path);
+  }
 });
 filesEl.addEventListener("change", event => {
   if (backgroundInteractionLocked()) {

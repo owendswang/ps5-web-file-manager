@@ -589,7 +589,9 @@ void usbntfs_spaces(strbuf_t *b,const char *current,int *first,int rescan) {
   pthread_mutex_lock(&lock);
   scan_locked(rescan);
   for(size_t i=0;i<volume_count;i++) {
-    usb_volume_t *v=&volumes[i]; if(!v->present)continue;
+    usb_volume_t *v=&volumes[i];
+    /* Keep the direct-path error, but only advertise NTFS and BitLocker signatures. */
+    if(!v->present || (v->format_error && strcmp(v->format_error,"ntfs_encrypted")))continue;
     if(!v->format_error && !v->volume && (!v->write_checked || rescan)) {
       /* Listing storage must not open an unvisited partition for writing. */
       ntfs_volume *probe=inspect_volume(v);

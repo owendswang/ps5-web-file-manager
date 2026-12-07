@@ -180,6 +180,7 @@ window.WFM_LANG = {
   taskCanceled: "{label} canceled",
   selectedForPaste: "Selected {name}. Enter the target folder, then choose {verb}",
   clipboardCleared: "Pending operation canceled",
+  downloadAsTar: "Download as one TAR?\n(OK = one TAR, Cancel = separate)",
   downloadStarted: "Download started: {name}",
   downloadInterrupted: "The download result could not be confirmed. Remaining downloads were stopped. Check your browser's downloads before retrying.",
   uploadFolderChoice: "Upload a folder?\n\nOK: choose a folder\nCancel: choose files",

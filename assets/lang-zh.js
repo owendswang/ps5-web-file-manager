@@ -180,6 +180,7 @@ window.WFM_LANG = {
   taskCanceled: "{label}已取消",
   selectedForPaste: "已选择 {name}，进入目标目录后点击{verb}",
   clipboardCleared: "已清除待操作项目",
+  downloadAsTar: "下载为一个 TAR？\n（确定＝一个 TAR，取消＝逐个下载）",
   downloadStarted: "已开始下载 {name}",
   downloadInterrupted: "无法确认下载结果，已停止后续下载。请检查浏览器下载列表后重试未完成的项目。",
   uploadFolderChoice: "选择要上传的目录？\n\n确定：选择目录\n取消：选择文件",
