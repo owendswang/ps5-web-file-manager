@@ -1,4 +1,5 @@
 let cwd = "/";
+let rewindingRootHistory = false;
 let entries = [];
 let selected = new Set();
 let focusedPath = null;
@@ -38,7 +39,7 @@ let uploadXhr = null;
 let uploadTerminalAbort = false;
 let L = {};
 
-const APP_VERSION = "v1.16";
+const APP_VERSION = "v1.15c";
 // Keep the existing storage prefix so saved passwords remain readable.
 const REMOTE_PASSWORD_KEY = "ps5-web-file-mgr:smb-password:";
 const remotePasswords = {};
@@ -706,13 +707,17 @@ function historyPath() {
   }
 }
 
-function writeHistoryPath(path, replace) {
+function writeHistoryPath(path, replace, allowDuplicate) {
   if (!window.history || !history.pushState) return;
   const hash = "#" + encodeURIComponent(path || "/");
-  if (window.location.hash === hash) return;
-  const state = { path: path || "/" };
+  if (!allowDuplicate && window.location.hash === hash) return;
+  const depth = (history.state && history.state.wfmDepth) || 0;
+  const state = { path: path || "/", wfmDepth: depth };
   if (replace && history.replaceState) history.replaceState(state, "", hash);
-  else history.pushState(state, "", hash);
+  else {
+    state.wfmDepth++;
+    history.pushState(state, "", hash);
+  }
 }
 
 function pathHistoryChain(path) {
@@ -743,7 +748,7 @@ function seedHistoryPath(path) {
   const chain = pathHistoryChain(path);
   writeHistoryPath(chain[0], true);
   // Keep one same-page Back entry at the share root, including after a reload.
-  if (isRemotePath(chain[0])) history.pushState({ path: chain[0] }, "", "#" + encodeURIComponent(chain[0]));
+  if (isRemotePath(chain[0])) writeHistoryPath(chain[0], false, true);
   for (let i = 1; i < chain.length; i++) {
     writeHistoryPath(chain[i], false);
   }
@@ -2413,6 +2418,12 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
     savePath(cwd);
     if (historyMode === "seed") seedHistoryPath(cwd);
     else if (historyMode) writeHistoryPath(cwd, historyMode === "replace");
+    const depth = history.state && history.state.wfmDepth;
+    if (cwd === "/" && depth > 0 && !rewindingRootHistory) {
+      // Leave the next Back to the browser at the first WFM history entry.
+      rewindingRootHistory = true;
+      history.go(-depth);
+    }
     entries = data.entries;
     for (const item of entries) item.displayName = decodeFsText(item.name);
     entries.sort(compareEntries);
@@ -3359,11 +3370,16 @@ window.addEventListener("beforeunload", event => {
   event.returnValue = "";
 });
 window.addEventListener("popstate", event => {
+  if (rewindingRootHistory) {
+    rewindingRootHistory = false;
+    writeHistoryPath("/", true);
+    return;
+  }
   const path = browsePath(event.state && event.state.path) || historyPath();
   const remoteRootPath = isRemotePath(cwd) ? pathHistoryChain(cwd)[0] : "";
   const holdRemoteRoot = remoteRootPath && (!path || !remoteContainsPath(remoteRootPath, path) ||
     (parentPath(cwd) === cwd && parentPath(path) === path));
-  if (holdRemoteRoot) history.pushState({ path: cwd }, "", "#" + encodeURIComponent(cwd));
+  if (holdRemoteRoot) writeHistoryPath(cwd, false, true);
   if (historyBlocked()) {
     writeHistoryPath(cwd, false);
     if (!aboutOverlayEl.hidden) {
@@ -3390,6 +3406,12 @@ window.addEventListener("popstate", event => {
     return;
   }
   if (holdRemoteRoot) return;
+  if (cwd === "/" && isRemotePath(path) && !(event.state && typeof event.state.wfmDepth === "number")) {
+    // A tab reloaded after an update may still have older SMB history entries.
+    writeHistoryPath("/", true);
+    history.back();
+    return;
+  }
   if (path && path !== cwd) {
     const revealPath = parentPath(cwd) === path ? cwd : "";
     loadAndReveal(path, false, false, true, null, revealPath);
