@@ -506,8 +506,13 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     ctx->error = errno;
     goto fail;
   }
+  ctx->stage = "preallocating temporary file";
+  if(size_text && transfer_prepare_output(ctx->fd, ctx->target, ctx->expected) < 0) {
+    ctx->failed = 1;
+    ctx->error = errno;
+    goto fail;
+  }
   ctx->stage = "allocating upload buffer";
-  if(size_text) wfm_set_transfer_size(ctx->fd, ctx->expected);
   if(!(ctx->buffer = malloc(UPLOAD_BUFFER_SIZE))) {
     ctx->failed = 1;
     ctx->error = ENOMEM;

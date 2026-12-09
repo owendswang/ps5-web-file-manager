@@ -39,7 +39,7 @@ let uploadXhr = null;
 let uploadTerminalAbort = false;
 let L = {};
 
-const APP_VERSION = "v1.15c";
+const APP_VERSION = "v1.16";
 // Keep the existing storage prefix so saved passwords remain readable.
 const REMOTE_PASSWORD_KEY = "ps5-web-file-mgr:smb-password:";
 const remotePasswords = {};

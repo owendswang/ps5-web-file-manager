@@ -29,6 +29,9 @@ ssize_t transfer_read_at(transfer_reader_t *reader, int fd, void *data,
                          size_t size, uint64_t offset);
 void transfer_reader_close(transfer_reader_t *reader);
 
+/* Prepare an empty temporary output. Returns 1 if preallocated, 0 for normal
+ * writes, or -1 if a failed reservation could not be safely rolled back. */
+int transfer_prepare_output(int fd, const char *target, uint64_t size);
 /* Shared disk/SMB write loop for copies, HTTP uploads and text saves. */
 int transfer_write_all(struct file_task *task, int fd, const char *target,
                        const void *data, size_t size,

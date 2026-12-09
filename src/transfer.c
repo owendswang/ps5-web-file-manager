@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#ifdef __SCE__
+#include <sys/mount.h>
+#endif
 
 #define TRANSFER_READ_SLOTS 3
 
@@ -164,6 +167,48 @@ transfer_read_at(transfer_reader_t *p, int fd, void *data, size_t size, uint64_t
   memcpy(data, buffer, (size_t)n);
   transfer_reader_advance(p, (size_t)n);
   return n;
+}
+
+#ifdef __SCE__
+#define BFS_ALIGNMENT (64 * 1024)
+
+int sceFsBfsExtendFile(int fd, off_t length);
+
+static int
+is_internal_bfs(int fd) {
+  struct statfs fs;
+  if(fstatfs(fd, &fs)) return 0;
+  if(!strcmp(fs.f_fstypename, "nullfs"))
+    return !strcmp(fs.f_mntonname, "/data") && !strcmp(fs.f_mntfromname, "/user/data");
+  return !strcmp(fs.f_fstypename, "bfs") && !strcmp(fs.f_mntonname, "/user") &&
+    !strcmp(fs.f_mntfromname, "ssd0.user");
+}
+#endif
+
+int
+transfer_prepare_output(int fd, const char *target, uint64_t size) {
+  wfm_set_transfer_size(fd, size);
+#ifdef __SCE__
+  if(!transfer_use_pipeline(size) || size > INT64_MAX || wfm_path_virtual(target)) return 0;
+  int saved_errno = errno;
+  int reserved = 0;
+  if(is_internal_bfs(fd)) {
+    off_t length = (off_t)(size - size % BFS_ALIGNMENT);
+    int status = sceFsBfsExtendFile(fd, length);
+#if WFM_DEBUG
+    fprintf(stderr, "BFS preallocate fd=%d bytes=%lld result=0x%08x\n",
+            fd, (long long)length, (unsigned int)status);
+#endif
+    if(status && ftruncate(fd, 0)) return -1;
+    if(lseek(fd, 0, SEEK_SET) < 0) return -1;
+    reserved = !status;
+  }
+  errno = saved_errno;
+  return reserved;
+#else
+  (void)target;
+  return 0;
+#endif
 }
 
 int transfer_write_all(file_task_t *task, int fd, const char *target,

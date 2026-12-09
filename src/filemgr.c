@@ -427,6 +427,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   int out = -1;
   int ret = -1;
   ssize_t n;
+  unsigned long long written = 0;
 
   task_update(task, TASK_RUNNING, dst, 0, NULL);
 
@@ -441,7 +442,8 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     goto done;
   }
   if(fstat(in, &st)) goto done;
-  wfm_set_transfer_size(out, (uint64_t)st.st_size);
+  int preallocated = transfer_prepare_output(out, dst, (uint64_t)st.st_size);
+  if(preallocated < 0) goto done;
   reader = transfer_reader_start(in, 0, (uint64_t)st.st_size, task);
   if(!reader) {
     if((uint64_t)st.st_size < buffer_size) buffer_size = st.st_size ? (size_t)st.st_size : 1;
@@ -452,10 +454,15 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     if(reader) n = transfer_reader_peek(reader, &data);
     else { do { n = read(in, buf, buffer_size); } while(n < 0 && errno == EINTR); }
     if(n <= 0) break;
-    if(transfer_write_all(task, out, dst, data, (size_t)n, NULL)) goto done;
+    if(transfer_write_all(task, out, dst, data, (size_t)n,
+                          preallocated ? &written : NULL)) goto done;
     if(reader) transfer_reader_advance(reader, (size_t)n);
   }
   if(n < 0) {
+    goto done;
+  }
+  if(preallocated && written != (uint64_t)st.st_size) {
+    errno = EIO;
     goto done;
   }
   if(fchmod_0777(out)) {
@@ -465,6 +472,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     errno = ECANCELED;
     goto done;
   }
+  if(preallocated && fsync(out)) goto done;
   ret = 0;
 
 done:

@@ -820,6 +820,7 @@ input[type="checkbox"] {
 .name-text {
   min-width: 0;
   overflow: hidden;
+  text-align: left;
   text-overflow: ellipsis;
 }
 
@@ -1030,8 +1031,6 @@ input[type="checkbox"] {
 
 .pkg-info-panel {
   width: 1100px;
-  height: auto;
-  max-height: calc(100vh - 96px);
 }
 
 .pkg-info-title {
@@ -1044,8 +1043,9 @@ input[type="checkbox"] {
 .pkg-info-content {
   min-height: 0;
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0px;
   margin-bottom: 18px;
+  overflow-y: auto;
 }
 
 .pkg-info-image-stage {
@@ -1058,19 +1058,12 @@ input[type="checkbox"] {
 }
 
 .pkg-info-image {
-  display: block;
-  width: auto;
-  height: auto;
-  max-width: 100%;
   max-height: 340px;
-  pointer-events: none;
-  -webkit-user-drag: none;
-  user-select: none;
 }
 
 .pkg-info-fields {
   min-width: 0;
-  min-height: 80px;
+  min-height: 0;
   flex: 1 1 auto;
   margin-bottom: 0;
   overflow-x: hidden;
