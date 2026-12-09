@@ -186,10 +186,10 @@ is_internal_bfs(int fd) {
 #endif
 
 int
-transfer_prepare_output(int fd, const char *target, uint64_t size) {
+transfer_prepare_output(int fd, uint64_t size) {
   wfm_set_transfer_size(fd, size);
 #ifdef __SCE__
-  if(!transfer_use_pipeline(size) || size > INT64_MAX || wfm_path_virtual(target)) return 0;
+  if(!transfer_use_pipeline(size) || size > INT64_MAX || wfm_fd_remote(fd)) return 0;
   int saved_errno = errno;
   int reserved = 0;
   if(is_internal_bfs(fd)) {
@@ -206,7 +206,6 @@ transfer_prepare_output(int fd, const char *target, uint64_t size) {
   errno = saved_errno;
   return reserved;
 #else
-  (void)target;
   return 0;
 #endif
 }

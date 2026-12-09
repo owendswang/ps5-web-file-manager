@@ -507,7 +507,7 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     goto fail;
   }
   ctx->stage = "preallocating temporary file";
-  if(size_text && transfer_prepare_output(ctx->fd, ctx->target, ctx->expected) < 0) {
+  if(size_text && transfer_prepare_output(ctx->fd, ctx->expected) < 0) {
     ctx->failed = 1;
     ctx->error = errno;
     goto fail;

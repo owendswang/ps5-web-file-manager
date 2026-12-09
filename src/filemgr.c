@@ -426,6 +426,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   int in = -1;
   int out = -1;
   int ret = -1;
+  int error;
   ssize_t n;
   unsigned long long written = 0;
 
@@ -442,7 +443,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     goto done;
   }
   if(fstat(in, &st)) goto done;
-  int preallocated = transfer_prepare_output(out, dst, (uint64_t)st.st_size);
+  int preallocated = transfer_prepare_output(out, (uint64_t)st.st_size);
   if(preallocated < 0) goto done;
   reader = transfer_reader_start(in, 0, (uint64_t)st.st_size, task);
   if(!reader) {
@@ -476,21 +477,25 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   ret = 0;
 
 done:
+  error = errno;
   transfer_reader_close(reader);
   free(buf);
   if(in >= 0) close(in);
-  if(out >= 0) {
-    if(close(out)) ret = -1;
+  if(out >= 0 && close(out) && !ret) {
+    error = errno;
+    ret = -1;
   }
   if(!ret && task_cancel_requested(task)) {
-    errno = ECANCELED;
+    error = ECANCELED;
     ret = -1;
   }
   if(!ret && rename(temp, dst)) {
+    error = errno;
     ret = -1;
   }
-  if(ret && temp[0]) {
-    unlink(temp);
+  if(ret) {
+    if(temp[0]) unlink(temp);
+    errno = error;
   }
   return ret;
 }
