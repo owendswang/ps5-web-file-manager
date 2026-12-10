@@ -23,6 +23,7 @@ int usbntfs_closedir(usbntfs_dir_t *dir);
 int usbntfs_open(const char *path, int flags);
 int usbntfs_close(int fd);
 int usbntfs_fstat(int fd, struct stat *st);
+int usbntfs_preallocate(int fd, uint64_t size);
 ssize_t usbntfs_read(int fd, void *data, size_t size);
 ssize_t usbntfs_pread(int fd, void *data, size_t size, off_t offset);
 ssize_t usbntfs_write(int fd, const void *data, size_t size);

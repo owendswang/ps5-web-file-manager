@@ -97,9 +97,19 @@ upload_writer(void *arg) {
   return NULL;
 }
 
+static char *
+upload_alloc_buffer(const upload_context_t *ctx) {
+  void *buffer;
+  if(usbntfs_fd(ctx->fd) && transfer_use_pipeline(ctx->expected) &&
+     !posix_memalign(&buffer, TRANSFER_BUFFER_ALIGNMENT, UPLOAD_BUFFER_SIZE)) {
+    return buffer;
+  }
+  return malloc(UPLOAD_BUFFER_SIZE);
+}
+
 static void
 upload_writer_start(upload_context_t *ctx) {
-  ctx->writer_buffer = malloc(UPLOAD_BUFFER_SIZE);
+  ctx->writer_buffer = upload_alloc_buffer(ctx);
   if(!ctx->writer_buffer) return;
   if(pthread_mutex_init(&ctx->writer_mutex, NULL) == 0) {
     if(pthread_cond_init(&ctx->writer_cond, NULL) == 0) {
@@ -513,7 +523,7 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     goto fail;
   }
   ctx->stage = "allocating upload buffer";
-  if(!(ctx->buffer = malloc(UPLOAD_BUFFER_SIZE))) {
+  if(!(ctx->buffer = upload_alloc_buffer(ctx))) {
     ctx->failed = 1;
     ctx->error = ENOMEM;
     goto fail;

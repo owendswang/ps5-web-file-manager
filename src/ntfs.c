@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "ntfs.h"
 #include "path_util.h"
+#include "transfer.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +38,7 @@
 #define NTFS_IDLE_SECONDS 30
 #define NTFS_FD_BASE 0x60000000
 #define NTFS_IO_BLOCK (256 * 1024)
+#define NTFS_LARGE_IO_BLOCK (1024 * 1024)
 typedef struct {
   char root[48], device[PATH_MAX];
   uint64_t offset, length, serial;
@@ -158,31 +160,42 @@ static ssize_t device_io(usb_volume_t *v, void *buffer, size_t count, uint64_t a
   unsigned char *data=buffer;
   size_t done=0;
   void *bounce=NULL;
-  if(posix_memalign(&bounce,4096,NTFS_IO_BLOCK+4096)) { errno=ENOMEM; return -1; }
+  size_t block=count>NTFS_IO_BLOCK ? NTFS_LARGE_IO_BLOCK : NTFS_IO_BLOCK;
   while(done<count) {
     uint64_t absolute=v->offset+at+done;
     size_t skip=absolute%v->sector;
+    uint64_t sector_start=absolute-skip;
     size_t n=count-done;
-    if(n>NTFS_IO_BLOCK-skip)n=NTFS_IO_BLOCK-skip;
+    if(n>block-skip)n=block-skip;
     size_t aligned=(skip+n+v->sector-1)/v->sector*v->sector;
-    ssize_t got;
-    if(!writing || skip || n!=aligned) {
-      do { got=pread(v->fd,bounce,aligned,(off_t)(absolute-skip)); } while(got<0 && errno==EINTR);
-      if(got!=(ssize_t)aligned) {
-        if(got>=0)errno=EIO;
-        log_device_error(v,"pread",absolute-skip,aligned);
-        free(bounce); return -1;
-      }
+    int direct=block>NTFS_IO_BLOCK && !skip && n==aligned &&
+      !((uintptr_t)(data+done)%TRANSFER_BUFFER_ALIGNMENT);
+    if(!direct && !bounce && posix_memalign(&bounce,TRANSFER_BUFFER_ALIGNMENT,block)) {
+      if(block==NTFS_IO_BLOCK) { errno=ENOMEM; return -1; }
+      block=NTFS_IO_BLOCK;
+      continue;
     }
-    if(writing) {
-      memcpy((char *)bounce+skip,data+done,n);
-      do { got=pwrite(v->fd,bounce,aligned,(off_t)(absolute-skip)); } while(got<0 && errno==EINTR);
-      if(got!=(ssize_t)aligned) {
-        if(got>=0)errno=EIO;
-        log_device_error(v,"pwrite",absolute-skip,aligned);
-        free(bounce); return -1;
+    void *io=direct?data+done:bounce;
+    ssize_t got=(ssize_t)aligned;
+    if(!writing || skip || n!=aligned) {
+      do { got=pread(v->fd,io,aligned,(off_t)sector_start); } while(got<0 && errno==EINTR);
+    }
+    int write_block=writing && got==(ssize_t)aligned;
+    if(write_block) {
+      if(!direct)memcpy((char *)bounce+skip,data+done,n);
+      do { got=pwrite(v->fd,io,aligned,(off_t)sector_start); } while(got<0 && errno==EINTR);
+    }
+    if(got!=(ssize_t)aligned) {
+      /* Retry the same range with smaller blocks if the device limits I/O size. */
+      if(aligned>NTFS_IO_BLOCK && (got>=0 || errno==EINVAL || errno==EFBIG)) {
+        block=NTFS_IO_BLOCK;
+        continue;
       }
-    } else memcpy(data+done,(char *)bounce+skip,n);
+      if(got>=0)errno=EIO;
+      log_device_error(v,write_block?"pwrite":"pread",sector_start,aligned);
+      free(bounce); return -1;
+    }
+    if(!writing && !direct)memcpy(data+done,(char *)bounce+skip,n);
     done+=n;
   }
   free(bounce);
@@ -759,6 +772,23 @@ int usbntfs_fstat(int fd,struct stat *st) {
   pthread_mutex_lock(&lock);
   usb_file_t *f=file_for(fd); int result=-1;
   if(f) { inode_stat(f->volume,f->inode,st); st->st_size=f->data->data_size; result=0; }
+  pthread_mutex_unlock(&lock); return result;
+}
+int usbntfs_preallocate(int fd,uint64_t size) {
+  pthread_mutex_lock(&lock);
+  usb_file_t *f=file_for(fd);
+  int result=-1;
+  if(f) {
+    if(!f->volume->present)fail("ntfs_disconnected",ENODEV);
+    else if((f->flags&O_ACCMODE)==O_RDONLY)errno=EBADF;
+    else if(!require_writable(f->volume)) {
+      if(!size || !(f->flags&O_EXCL) || f->data->data_size ||
+         (f->data->data_flags&(ATTR_COMPRESSION_MASK|ATTR_IS_ENCRYPTED|ATTR_IS_SPARSE)))result=0;
+      else if(size>(uint64_t)INT64_MAX-(f->volume->volume->cluster_size-1))errno=EFBIG;
+      /* Reserve clusters without initializing them. Callers verify bytes written. */
+      else if(!ntfs_attr_truncate_solid(f->data,(s64)size))result=1;
+    }
+  }
   pthread_mutex_unlock(&lock); return result;
 }
 static ssize_t file_io(int fd,void *data,size_t size,off_t offset,int writing) {

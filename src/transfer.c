@@ -1,5 +1,6 @@
 #include "transfer.h"
 #include "filemgr_internal.h"
+#include "ntfs.h"
 #include "vfs.h"
 
 #include <errno.h>
@@ -97,7 +98,7 @@ transfer_reader_create(int fd, uint64_t start, uint64_t size, file_task_t *task)
     pthread_mutex_destroy(&p->lock); free(p); return NULL;
   }
   for(int i = 0; i < p->slot_count; i++) {
-    if(posix_memalign((void **)&p->slots[i].data, 4096, TRANSFER_READ_BUFFER_SIZE)) {
+    if(posix_memalign((void **)&p->slots[i].data, TRANSFER_BUFFER_ALIGNMENT, TRANSFER_READ_BUFFER_SIZE)) {
       transfer_reader_close(p); return NULL;
     }
   }
@@ -175,36 +176,53 @@ transfer_read_at(transfer_reader_t *p, int fd, void *data, size_t size, uint64_t
 int sceFsBfsExtendFile(int fd, off_t length);
 
 static int
-is_internal_bfs(int fd) {
-  struct statfs fs;
-  if(fstatfs(fd, &fs)) return 0;
-  if(!strcmp(fs.f_fstypename, "nullfs"))
-    return !strcmp(fs.f_mntonname, "/data") && !strcmp(fs.f_mntfromname, "/user/data");
-  return !strcmp(fs.f_fstypename, "bfs") && !strcmp(fs.f_mntonname, "/user") &&
-    !strcmp(fs.f_mntfromname, "ssd0.user");
+is_internal_bfs(const struct statfs *fs) {
+  if(!strcmp(fs->f_fstypename, "nullfs"))
+    return !strcmp(fs->f_mntonname, "/data") && !strcmp(fs->f_mntfromname, "/user/data");
+  return !strcmp(fs->f_fstypename, "bfs") && !strcmp(fs->f_mntonname, "/user") &&
+    !strcmp(fs->f_mntfromname, "ssd0.user");
+}
+
+static int
+is_usb_exfat(const struct statfs *fs) {
+  const char *mount = fs->f_mntonname;
+  return !strcmp(fs->f_fstypename, "exfatfs") && !strncmp(mount, "/mnt/usb", 8) &&
+    mount[8] >= '0' && mount[8] <= '7' && !mount[9];
 }
 #endif
 
 int
 transfer_prepare_output(int fd, uint64_t size) {
   wfm_set_transfer_size(fd, size);
+  if(!transfer_use_pipeline(size) || size > INT64_MAX) return 0;
+  if(usbntfs_fd(fd)) return usbntfs_preallocate(fd, size);
 #ifdef __SCE__
-  if(!transfer_use_pipeline(size) || size > INT64_MAX || wfm_fd_remote(fd)) return 0;
+  if(wfm_fd_remote(fd)) return 0;
   int saved_errno = errno;
-  int reserved = 0;
-  if(is_internal_bfs(fd)) {
-    off_t length = (off_t)(size - size % BFS_ALIGNMENT);
-    int status = sceFsBfsExtendFile(fd, length);
-#if WFM_DEBUG
-    fprintf(stderr, "BFS preallocate fd=%d bytes=%lld result=0x%08x\n",
-            fd, (long long)length, (unsigned int)status);
-#endif
-    if(status && ftruncate(fd, 0)) return -1;
-    if(lseek(fd, 0, SEEK_SET) < 0) return -1;
-    reserved = !status;
+  struct statfs fs;
+  if(fstatfs(fd, &fs)) {
+    errno = saved_errno;
+    return 0;
   }
+  int bfs = is_internal_bfs(&fs);
+  if(!bfs && !is_usb_exfat(&fs)) return 0;
+
+  off_t length = (off_t)size;
+  int status;
+  if(bfs) {
+    length -= length % BFS_ALIGNMENT;
+    status = sceFsBfsExtendFile(fd, length);
+  } else {
+    do { status = ftruncate(fd, length); } while(status && errno == EINTR);
+  }
+#if WFM_DEBUG
+  fprintf(stderr, "%s preallocate fd=%d bytes=%lld result=0x%08x\n",
+          bfs ? "BFS" : "exFAT", fd, (long long)length, (unsigned int)status);
+#endif
+  if(status && ftruncate(fd, 0)) return -1;
+  if(bfs && lseek(fd, 0, SEEK_SET) < 0) return -1;
   errno = saved_errno;
-  return reserved;
+  return !status;
 #else
   return 0;
 #endif
