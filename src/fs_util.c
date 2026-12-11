@@ -28,14 +28,22 @@ ignore_chmod_error(int err) {
   return err == ENOTSUP || err == EPERM || err == EINVAL || err == EROFS;
 }
 
+#ifdef __SCE__
+int
+is_ps5_usb_mount(const char *mount) {
+  return !strncmp(mount, "/mnt/usb", 8) &&
+    mount[8] >= '0' && mount[8] <= '7' && !mount[9];
+}
+#endif
+
 #ifndef __linux__
-static int
-fs_type_has_unix_modes(const char *type) {
-  return strcmp(type, "exfat") &&
-         strcmp(type, "exfatfs") &&
-         strcmp(type, "msdosfs") &&
-         strcmp(type, "fat") &&
-         strcmp(type, "vfat");
+int
+is_fat_filesystem(const char *type) {
+  return !strcmp(type, "exfat") ||
+         !strcmp(type, "exfatfs") ||
+         !strcmp(type, "msdosfs") ||
+         !strcmp(type, "fat") ||
+         !strcmp(type, "vfat");
 }
 #endif
 
@@ -51,7 +59,7 @@ path_has_unix_modes(const char *path) {
   if(statfs(path, &fs)) {
     return 1;
   }
-  return fs_type_has_unix_modes(fs.f_fstypename);
+  return !is_fat_filesystem(fs.f_fstypename);
 #endif
 }
 
@@ -67,7 +75,7 @@ fd_has_unix_modes(int fd) {
   if(fstatfs(fd, &fs)) {
     return 1;
   }
-  return fs_type_has_unix_modes(fs.f_fstypename);
+  return !is_fat_filesystem(fs.f_fstypename);
 #endif
 }
 

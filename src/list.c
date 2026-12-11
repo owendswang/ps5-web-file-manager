@@ -5,13 +5,34 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#ifdef __SCE__
+#include <sys/mount.h>
+#endif
 #include <unistd.h>
 
 #include "json_util.h"
 #include "ntfs.h"
 #include "path_util.h"
 #include "vfs.h"
+
+static int
+hide_windows_dirs(const char *path) {
+  if(strncmp(path, "/mnt/", 5)) return 0;
+  const char *end = strchr(path + 5, '/');
+  if(end && end[strspn(end, "/")]) return 0;
+  if(usbntfs_path(path)) return 1;
+#ifdef __SCE__
+  struct statfs fs;
+  size_t len = end ? (size_t)(end - path) : strlen(path);
+  return !statfs(path, &fs) && is_fat_filesystem(fs.f_fstypename) &&
+    is_ps5_usb_mount(fs.f_mntonname) &&
+    strlen(fs.f_mntonname) == len && !strncmp(fs.f_mntonname, path, len);
+#else
+  return 0;
+#endif
+}
 
 static char
 mode_type(const struct stat *st) {
@@ -55,6 +76,7 @@ api_list(struct MHD_Connection *conn) {
   json_escape(&b, parent);
   strbuf_append(&b, ",\"entries\":[");
 
+  int hide_system_dirs = hide_windows_dirs(path);
   while((name = wfm_readdir_name(dir))) {
     char child[PATH_MAX];
 
@@ -63,6 +85,10 @@ api_list(struct MHD_Connection *conn) {
     }
     if(path_join(child, sizeof(child), path, name) ||
        lstat(child, &st)) {
+      continue;
+    }
+    if(hide_system_dirs && S_ISDIR(st.st_mode) &&
+       (!strcasecmp(name, "System Volume Information") || !strcasecmp(name, "$RECYCLE.BIN"))) {
       continue;
     }
 

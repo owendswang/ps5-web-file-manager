@@ -182,13 +182,6 @@ is_internal_bfs(const struct statfs *fs) {
   return !strcmp(fs->f_fstypename, "bfs") && !strcmp(fs->f_mntonname, "/user") &&
     !strcmp(fs->f_mntfromname, "ssd0.user");
 }
-
-static int
-is_usb_exfat(const struct statfs *fs) {
-  const char *mount = fs->f_mntonname;
-  return !strcmp(fs->f_fstypename, "exfatfs") && !strncmp(mount, "/mnt/usb", 8) &&
-    mount[8] >= '0' && mount[8] <= '7' && !mount[9];
-}
 #endif
 
 int
@@ -205,7 +198,7 @@ transfer_prepare_output(int fd, uint64_t size) {
     return 0;
   }
   int bfs = is_internal_bfs(&fs);
-  if(!bfs && !is_usb_exfat(&fs)) return 0;
+  if(!bfs && (strcmp(fs.f_fstypename, "exfatfs") || !is_ps5_usb_mount(fs.f_mntonname))) return 0;
 
   off_t length = (off_t)size;
   int status;
