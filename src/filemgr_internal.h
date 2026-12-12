@@ -89,6 +89,7 @@ file_task_t *find_task_locked(unsigned long id);
 void task_update(file_task_t *task, task_state_t state, const char *current,
                  unsigned long long add_done, const char *error);
 void record_task_completion_locked(file_task_t *task, time_t completed_at);
+long long timespec_delta_ns(const struct timespec *end, const struct timespec *start);
 
 enum MHD_Result send_json_ok(struct MHD_Connection *conn);
 enum MHD_Result send_json_error(struct MHD_Connection *conn,
@@ -121,7 +122,7 @@ int check_target_space(const char *target, unsigned long long required,
                        char *arg, size_t arg_size);
 int target_available_space(const char *target, unsigned long long *available);
 int count_task_path_bytes(file_task_t *task, const char *path,
-                          const char *display, unsigned long long *total,
+                          const char *alias_probe, unsigned long long *total,
                           size_t *file_count, size_t *dir_count);
 
 enum MHD_Result api_upload_prepare(struct MHD_Connection *conn,

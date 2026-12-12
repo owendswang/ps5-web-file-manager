@@ -130,7 +130,7 @@ find_task_locked(unsigned long id) {
   return NULL;
 }
 
-static long long
+long long
 timespec_delta_ns(const struct timespec *end, const struct timespec *start) {
   return (long long)(end->tv_sec - start->tv_sec) * 1000000000LL +
          (long long)(end->tv_nsec - start->tv_nsec);

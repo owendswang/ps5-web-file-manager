@@ -38,6 +38,7 @@ struct wfm_dir {
   struct smb2_context *ctx;
   struct smb2dir *remote;
   struct smb2dirent *last;
+  pthread_t owner;
   int error;
   dev_t device;
   char path[PATH_MAX];
@@ -97,7 +98,7 @@ int wfm_stat(const char *path, struct stat *st) {
   char parent[PATH_MAX];
   if(!path_dirname(path, parent, sizeof(parent))) {
     for(wfm_dir_t *dir = remote_dirs; dir; dir = dir->next) {
-      if(!strcmp(dir->path, parent) && dir->last &&
+      if(pthread_equal(dir->owner, pthread_self()) && !strcmp(dir->path, parent) && dir->last &&
          !strcmp(dir->last->name, path_basename(path))) {
         convert_stat(&dir->last->st, dir->device, st);
         smb_unlock();
@@ -189,6 +190,7 @@ wfm_dir_t *wfm_opendir(const char *path) {
     smb_unlock(); errno = error; return NULL;
   }
   strcpy(dir->path, a.path);
+  dir->owner = pthread_self();
   dir->device = remote_device(&a);
   dir->next = remote_dirs;
   remote_dirs = dir;

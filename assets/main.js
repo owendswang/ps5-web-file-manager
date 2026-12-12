@@ -1,6 +1,8 @@
 let cwd = "/";
 let rewindingRootHistory = false;
 let entries = [];
+// A null value marks a requested path whose size cell is no longer visible.
+const folderSizeButtons = new Map();
 let selected = new Set();
 let focusedPath = null;
 let trackedTask = null;
@@ -448,21 +450,21 @@ async function fetchText(path, params) {
   };
 }
 
-function formatSize(size, type) {
-  if (type === "d") return "";
+function formatSize(size) {
   return formatBytes(size, true);
 }
 
+const UNIT_PREFIXES = ["", "K", "M", "G", "T", "P", "E"];
+
 function formatBytes(size, decimals) {
-  const units = ["B", "KB", "MB", "GB", "TB"];
   let value = Number(size || 0);
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
+  while (value >= 1024 && unit < UNIT_PREFIXES.length - 1) {
     value /= 1024;
     unit++;
   }
   if (!unit) return value + " B";
-  return (decimals ? value.toFixed(2) : Math.round(value)) + " " + units[unit];
+  return (decimals ? value.toFixed(2) : Math.round(value)) + " " + UNIT_PREFIXES[unit] + "B";
 }
 
 function formatTime(seconds) {
@@ -1942,6 +1944,12 @@ function compareText(a, b) {
   return String(a || "").localeCompare(String(b || ""));
 }
 
+function entrySize(item) {
+  if (item.type !== "d") return Number(item.size || 0);
+  const button = folderSizeButtons.get(item.path);
+  return button ? button.folderBytes : undefined;
+}
+
 function compareEntries(a, b) {
   if (sortDir === "none") {
     if (a.type === "d" && b.type !== "d") return -1;
@@ -1954,8 +1962,12 @@ function compareEntries(a, b) {
   let result = 0;
   if (sortKey === "name") result = compareText(displayName(a), displayName(b));
   else if (sortKey === "type") result = compareText(itemTypeLabel(a), itemTypeLabel(b));
-  else if (sortKey === "size") result = (a.type === "d" ? 0 : Number(a.size || 0)) -
-    (b.type === "d" ? 0 : Number(b.size || 0));
+  else if (sortKey === "size") {
+    const aSize = entrySize(a);
+    const bSize = entrySize(b);
+    result = aSize === undefined || bSize === undefined ?
+      Number(aSize !== undefined) - Number(bSize !== undefined) : aSize - bSize;
+  }
   else if (sortKey === "mtime") result = Number(a.mtime || 0) - Number(b.mtime || 0);
   else if (sortKey === "mode") result = Number(a.mode || 0) - Number(b.mode || 0);
 
@@ -2083,7 +2095,7 @@ function updateButtons() {
   document.getElementById("mkdirBtn").disabled = locked;
   newTextBtn.disabled = locked;
   const virtualStorage = isVirtualStoragePath(cwd);
-  for (const button of filesEl.querySelectorAll(".row-action, .mode-action, .row-tool")) {
+  for (const button of filesEl.querySelectorAll(".row-action, .mode-action, .size-action:not(.measured), .row-tool")) {
     if (button.classList.contains("mode-action")) setActionAvailability(button, locked, virtualStorage);
     else button.disabled = locked;
   }
@@ -2271,6 +2283,136 @@ function runRowAction(item, action) {
   action();
 }
 
+function resetFolderSize(button) {
+  const xhr = button.sizeRequest;
+  const hadSize = button.folderBytes !== undefined;
+  button.sizeRequest = null;
+  delete button.folderBytes;
+  if (xhr) xhr.abort();
+  button.classList.remove("counting");
+  button.textContent = "—";
+  button.parentNode.title = t("folderSize");
+  return hadSize;
+}
+
+function clearFolderSizes() {
+  let clearedSize = false;
+  for (const button of folderSizeButtons.values()) {
+    if (button && resetFolderSize(button)) clearedSize = true;
+  }
+  return clearedSize && sortKey === "size";
+}
+
+function clearHiddenFolderSizes() {
+  if (clearFolderSizes()) {
+    entries.sort(compareEntries);
+    render();
+  }
+}
+
+function lockFolderSize(button, path) {
+  folderSizeButtons.set(path, button);
+  button.disabled = true;
+  button.classList.add("measured");
+}
+
+function formatFolderCount(count) {
+  let unit = 0;
+  let scale = 1;
+  while (count >= scale * 1000 && unit < UNIT_PREFIXES.length - 1) {
+    scale *= 1000;
+    unit++;
+  }
+  return unit ? Math.floor(count / (scale / 10)) / 10 + UNIT_PREFIXES[unit] : String(count);
+}
+
+function showFolderCount(button, count) {
+  button.textContent = count === 1 && L.folderSingleFile ? t("folderSingleFile") :
+    t("folderCountProgress", { count: formatFolderCount(count) });
+  button.parentNode.title = t("folderFiles", { count });
+}
+
+function reorderMeasuredFolder(row, path) {
+  if (sortKey !== "size" || row.parentNode !== filesEl) return;
+  entries.sort(compareEntries);
+  const index = visibleEntries().findIndex(item => item.path === path);
+  const previous = row.sectionRowIndex;
+  if (index >= 0 && index !== previous) {
+    clearHoverPath();
+    // The row still occupies its old slot when choosing the insertion point.
+    const next = index > previous ? index + 1 : index;
+    filesEl.insertBefore(row, filesEl.rows[next] || null);
+  }
+}
+
+async function measureFolder(button, path) {
+  if (button.disabled || folderSizeButtons.has(path)) return;
+  lockFolderSize(button, path);
+  const cell = button.parentNode;
+  const xhr = new XMLHttpRequest();
+  button.sizeRequest = xhr;
+  button.classList.add("counting");
+  showFolderCount(button, 0);
+  function fail(message) {
+    if (button.sizeRequest !== xhr) return;
+    resetFolderSize(button);
+    if (message) {
+      cell.title = message;
+      setStatus(message);
+    }
+  }
+  try {
+    await ensureRemotePaths({ path });
+    if (button.sizeRequest !== xhr) return;
+    xhr.open("GET", "/api/folder-size?path=" + encodeURIComponent(path));
+    xhr.onprogress = xhr.onload = event => {
+      if (button.sizeRequest !== xhr) return;
+      // A progress event can split a record or deliver several at once.
+      const done = event.type === "load";
+      const text = done ? xhr.responseText.trim() : xhr.responseText;
+      const end = done ? text.length : text.lastIndexOf("\n");
+      if (end < 0) return;
+      let data;
+      try { data = JSON.parse(text.slice(text.lastIndexOf("\n", end - 1) + 1, end)); }
+      catch (err) { return fail(t("backendError")); }
+      if (!data) return fail(t("backendError"));
+      if (!done) {
+        if (typeof data.files === "number") showFolderCount(button, data.files);
+        return;
+      }
+      if (xhr.status !== 200 || typeof data.bytes !== "number") {
+        return fail(backendErrorText(data.error_code, data.error_arg, data.error));
+      }
+      button.sizeRequest = null;
+      button.folderBytes = data.bytes;
+      button.classList.remove("counting");
+      button.textContent = formatSize(data.bytes);
+      cell.title = t("folderFiles", { count: data.files });
+      reorderMeasuredFolder(cell.parentNode, path);
+    };
+    xhr.onerror = () => fail(t("backendError"));
+    xhr.send();
+  } catch (err) {
+    fail(err.code === "smb_password_canceled" ? "" : err.message);
+  }
+}
+
+function sizeCell(item) {
+  if (item.type !== "d") return classCell("size-col", formatSize(item.size));
+  const old = folderSizeButtons.get(item.path);
+  if (old) return old.parentNode;
+  const td = document.createElement("td");
+  td.className = "size-col folder-size";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "size-action";
+  button.setAttribute("aria-label", t("folderSize") + " " + displayName(item));
+  if (folderSizeButtons.has(item.path)) lockFolderSize(button, item.path);
+  td.appendChild(button);
+  resetFolderSize(button);
+  return td;
+}
+
 function render() {
   hoveredRow = null;
   const visible = visibleEntries();
@@ -2346,13 +2488,22 @@ function render() {
       selectTd,
       nameTd,
       classCell("type-col", itemTypeLabel(item)),
-      classCell("size-col", formatSize(item.size, item.type)),
+      sizeCell(item),
       classCell("time-col", formatTime(item.mtime)),
       modeTd
     );
     if (touchRowTools.matches) fillRowTools(tr);
     fragment.appendChild(tr);
   }
+  // Visible cells have already moved to the fragment.
+  let clearedSize = false;
+  folderSizeButtons.forEach((button, path) => {
+    if (button && filesEl.contains(button)) {
+      if (resetFolderSize(button)) clearedSize = true;
+      folderSizeButtons.set(path, null);
+    }
+  });
+  if (clearedSize && sortKey === "size") entries.sort(compareEntries);
   filesEl.innerHTML = "";
   filesEl.appendChild(fragment);
   emptyEl.hidden = visible.length !== 0;
@@ -2399,6 +2550,7 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
   if ((busy && !force) || loadingPath) return;
   let storageRemoved;
   loadingPath = path;
+  const reorderOnFailure = clearFolderSizes();
   updateButtons();
   startContentLoadingTimer();
   try {
@@ -2425,6 +2577,7 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
       history.go(-depth);
     }
     entries = data.entries;
+    folderSizeButtons.clear();
     for (const item of entries) item.displayName = decodeFsText(item.name);
     entries.sort(compareEntries);
     selected.clear();
@@ -2435,6 +2588,10 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
     setStatus(t("totalItems", { count: entries.length }));
     return true;
   } catch (err) {
+    if (reorderOnFailure) {
+      entries.sort(compareEntries);
+      render();
+    }
     setStatus(err.message);
     if (rescan) storageRemoved = await refreshSpaces(true);
     if (alertOnError && err.code !== "smb_password_canceled") alert(err.message);
@@ -3364,6 +3521,10 @@ window.addEventListener("resize", () => {
   renderSinglePermissionPath();
   renderSingleExtractPath();
 });
+window.addEventListener("pagehide", clearHiddenFolderSizes);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearHiddenFolderSizes();
+});
 window.addEventListener("beforeunload", event => {
   if (!historyBlocked()) return;
   event.preventDefault();
@@ -3512,6 +3673,12 @@ filesEl.addEventListener("click", event => {
   const row = findRowFromTarget(event.target);
   if (!row) return;
   let target = event.target;
+  if (target.classList.contains("size-action")) {
+    if (target.disabled || backgroundInteractionLocked()) return;
+    focusPath(row.dataset.path);
+    measureFolder(target, row.dataset.path);
+    return;
+  }
   while (target && target !== row && !target.classList.contains("row-action") &&
       !target.classList.contains("row-tool")) target = target.parentNode;
   if (target === row) return;

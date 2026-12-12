@@ -23,6 +23,7 @@ typedef struct net_entry { char name[256]; struct stat st; } net_entry_t;
 struct net_dir {
   char path[PATH_MAX];
   net_entry_t *items;
+  pthread_t owner;
   size_t count, capacity, position;
   struct stat self;
   int found;
@@ -506,6 +507,7 @@ net_dir_t *net_opendir(const char *path) {
     int error=errno; free(dir->items); free(dir); errno=error; return NULL;
   }
   if(!S_ISDIR(dir->self.st_mode)) { free(dir->items); free(dir); errno=ENOTDIR; return NULL; }
+  dir->owner=pthread_self();
   pthread_mutex_lock(&registry_lock); dir->next=directories; directories=dir; pthread_mutex_unlock(&registry_lock);
   return dir;
 }
@@ -526,6 +528,8 @@ int net_stat(const char *path,struct stat *st) {
   if(path_dirname(path,parent,sizeof(parent))) { errno=ENAMETOOLONG; return -1; }
   pthread_mutex_lock(&registry_lock);
   for(net_dir_t *dir=directories;dir;dir=dir->next) {
+    /* Never read another walk's cursor or search its copy of a large listing. */
+    if(!pthread_equal(dir->owner,pthread_self()))continue;
     if(!strcmp(dir->path,path)) { *st=dir->self; pthread_mutex_unlock(&registry_lock); return 0; }
     if(strcmp(dir->path,parent))continue;
     /* The caller normally stats the entry just returned by readdir, as in SMB. */

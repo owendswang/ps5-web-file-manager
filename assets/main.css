@@ -728,10 +728,12 @@ th.size-col {
   text-align: center;
 }
 
-td.mode-col {
+td.mode-col,
+td.folder-size {
   padding: 0;
 }
 
+.size-action,
 .mode-action {
   width: 100%;
   min-width: 0;
@@ -741,6 +743,26 @@ td.mode-col {
   border: 0;
   border-radius: 0;
   background: transparent;
+}
+
+.size-action {
+  justify-content: flex-end;
+  padding: 0 18px 0 0;
+}
+
+.size-action.counting {
+  font-size: 16px;
+}
+
+.size-action.measured:disabled {
+  opacity: 1;
+}
+
+td.size-col {
+  padding-left: 0;
+}
+
+.mode-action {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -1794,9 +1816,14 @@ input[type="checkbox"] {
   .parent-nav-button,
   .select-hit,
   .row-action,
+  .size-action,
   .mode-action {
     height: 56px;
     min-height: 56px;
+  }
+
+  .size-action {
+    padding-right: 12px;
   }
 
   .permission-overlay {

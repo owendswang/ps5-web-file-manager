@@ -38,6 +38,7 @@
 #include "browser_patch.h"
 
 #define TRANSFER_ALERT_THRESHOLD (10 * 60)
+#define FOLDER_SIZE_INTERVAL_NS 200000000LL
 
 #ifndef __linux__
 typedef struct shell_ui_uri_param {
@@ -270,9 +271,8 @@ send_json_error(struct MHD_Connection *conn, unsigned int status,
   return send_json_error_detail(conn, status, msg, api_error_code(msg), NULL);
 }
 
-enum MHD_Result
-send_json_error_detail(struct MHD_Connection *conn, unsigned int status,
-                       const char *msg, const char *code, const char *arg) {
+static char *
+error_json(const char *msg, const char *code, const char *arg) {
   const char *ntfs_code = usbntfs_error();
   if(ntfs_code) code = ntfs_code;
   strbuf_t b = {0};
@@ -285,7 +285,13 @@ send_json_error_detail(struct MHD_Connection *conn, unsigned int status,
   strbuf_append(&b, ",\"error_arg\":");
   json_escape(&b, arg ? arg : fallback);
   strbuf_append(&b, "}");
-  return send_buffer(conn, status, b.data, "application/json");
+  return b.data;
+}
+
+enum MHD_Result
+send_json_error_detail(struct MHD_Connection *conn, unsigned int status,
+                       const char *msg, const char *code, const char *arg) {
+  return send_buffer(conn, status, error_json(msg, code, arg), "application/json");
 }
 
 static int task_target_path(file_task_t *task, const char *src,
@@ -293,92 +299,170 @@ static int task_target_path(file_task_t *task, const char *src,
 static int chmod_task_path(file_task_t *task, const char *path,
                            unsigned int mode, int recursive);
 
-static int count_path_bytes_sync(file_task_t *task, const char *path,
-                                 const char *display,
-                                 unsigned long long *total,
-                                 size_t *file_count, size_t *dir_count,
-                                 const char *alias_probe);
+/* Task preparation runs this walk to completion. A size response advances
+   the same walk one time slice at a time, keeping only the open ancestors. */
+typedef struct count_dir {
+  struct count_dir *parent;
+  DIR *dir;
+  char path[];
+} count_dir_t;
 
-static int
-count_dir_bytes_sync(file_task_t *task, const char *path, const char *display,
-                     unsigned long long *total, size_t *file_count,
-                     size_t *dir_count, const char *alias_probe) {
-  DIR *dir = opendir(path);
-  const char *name;
-  int ret = -1;
+typedef struct {
+  count_dir_t *top;
+  unsigned long long bytes;
+  size_t files, dirs;
+} path_count_t;
 
-  if(!dir) {
-    return -1;
-  }
-  while((name = wfm_readdir_name(dir))) {
-    char child[PATH_MAX];
-    char display_child[PATH_MAX];
-    if(!strcmp(name, ".") || !strcmp(name, "..")) {
-      continue;
-    }
-    if(alias_probe && !strcmp(name, alias_probe)) {
-      task_set_error_code(task, "destination_inside_source", NULL);
-      errno = ELOOP;
-      goto done;
-    }
-    if(task && task_cancel_requested(task)) {
-      goto done;
-    }
-    if(path_join(child, sizeof(child), path, name) ||
-       (display && path_join(display_child, sizeof(display_child), display, name)) ||
-       count_path_bytes_sync(task, child, display ? display_child : NULL,
-                             total, file_count, dir_count, alias_probe)) {
-      goto done;
-    }
-  }
-  if(wfm_dir_error(dir)) goto done;
-  ret = 0;
-done:
-  closedir(dir);
-  return ret;
+static void
+count_pop(path_count_t *count) {
+  count_dir_t *dir = count->top;
+  count->top = dir->parent;
+  closedir(dir->dir);
+  free(dir);
+}
+
+static void
+count_clear(path_count_t *count) {
+  int error = errno;
+  while(count->top) count_pop(count);
+  errno = error;
 }
 
 static int
-count_path_bytes_sync(file_task_t *task, const char *path, const char *display,
-                      unsigned long long *total, size_t *file_count,
-                      size_t *dir_count, const char *alias_probe) {
+count_entry(path_count_t *count, file_task_t *task, const char *path) {
   struct stat st;
 
   if(task && task_cancel_requested(task)) {
     return -1;
   }
   if(task) {
-    task_update(task, TASK_RUNNING, display ? display : path, 0, NULL);
+    task_update(task, TASK_RUNNING, path, 0, NULL);
   }
   if(lstat(path, &st)) {
     return -1;
   }
   if(S_ISDIR(st.st_mode)) {
-    if(dir_count) (*dir_count)++;
-    return count_dir_bytes_sync(task, path, display, total, file_count,
-                                dir_count, alias_probe);
-  }
-  if(S_ISREG(st.st_mode)) {
-    *total += (unsigned long long)st.st_size;
-    if(file_count) (*file_count)++;
+    count_dir_t *dir = malloc(sizeof(*dir) + strlen(path) + 1);
+    if(!dir) return -1;
+    dir->dir = opendir(path);
+    if(!dir->dir) {
+      free(dir);
+      return -1;
+    }
+    strcpy(dir->path, path);
+    dir->parent = count->top;
+    count->top = dir;
+    count->dirs++;
+  } else if(S_ISREG(st.st_mode)) {
+    if(st.st_size < 0 || (unsigned long long)st.st_size > ULLONG_MAX - count->bytes) {
+      errno = EOVERFLOW;
+      return -1;
+    }
+    count->bytes += st.st_size;
+    count->files++;
   }
   return 0;
 }
 
-#define count_path_bytes count_path_bytes_sync
+static int
+count_next(path_count_t *count, file_task_t *task, const char *alias_probe) {
+  count_dir_t *dir = count->top;
+  const char *name = wfm_readdir_name(dir->dir);
+  if(!name) {
+    if(wfm_dir_error(dir->dir)) return -1;
+    count_pop(count);
+    return 0;
+  }
+  if(!strcmp(name, ".") || !strcmp(name, "..")) return 0;
+  if(alias_probe && !strcmp(name, alias_probe)) {
+    task_set_error_code(task, "destination_inside_source", NULL);
+    errno = ELOOP;
+    return -1;
+  }
+  char child[PATH_MAX];
+  if(path_join(child, sizeof(child), dir->path, name)) return -1;
+  return count_entry(count, task, child);
+}
 
 int
-count_task_path_bytes(file_task_t *task, const char *path, const char *display,
+count_task_path_bytes(file_task_t *task, const char *path, const char *alias_probe,
                       unsigned long long *total, size_t *file_count,
                       size_t *dir_count) {
-  return count_path_bytes(task, path, display, total, file_count, dir_count, NULL);
+  path_count_t count = {.bytes = *total};
+  int result = count_entry(&count, task, path);
+  while(!result && count.top) result = count_next(&count, task, alias_probe);
+  count_clear(&count);
+  *total = count.bytes;
+  *file_count += count.files;
+  *dir_count += count.dirs;
+  return result;
+}
+
+static void
+folder_size_close(void *cls) {
+  count_clear(cls);
+  free(cls);
+}
+
+static ssize_t
+folder_size_read(void *cls, uint64_t pos, char *buf, size_t max) {
+  path_count_t *count = cls;
+  struct timespec start, now;
+  int result = 0, n;
+  (void)pos;
+  if(!count->top) return MHD_CONTENT_READER_END_OF_STREAM;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  while(count->top && !(result = count_next(count, NULL, NULL))) {
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if(timespec_delta_ns(&now, &start) >= FOLDER_SIZE_INTERVAL_NS) break;
+  }
+  if(result) {
+    char *error = error_json(NULL, NULL, NULL);
+    count_clear(count);
+    if(!error) return MHD_CONTENT_READER_END_WITH_ERROR;
+    n = snprintf(buf, max, "%s\n", error);
+    free(error);
+  } else if(count->top) n = snprintf(buf, max, "{\"files\":%zu}\n", count->files);
+  else n = snprintf(buf, max, "{\"files\":%zu,\"bytes\":%llu}\n", count->files, count->bytes);
+  return n < 0 || (size_t)n >= max ? MHD_CONTENT_READER_END_WITH_ERROR : n;
+}
+
+static enum MHD_Result
+api_folder_size(struct MHD_Connection *conn) {
+  char *path = fs_path_value(query_value(conn, "path"));
+  if(!path || (*path != '/' && !remote_path(path)) || strlen(path) >= PATH_MAX) {
+    free(path);
+    return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid path");
+  }
+  path_count_t *count = calloc(1, sizeof(*count));
+  if(!count) {
+    free(path);
+    return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
+  }
+  int result = count_entry(count, NULL, path);
+  free(path);
+  if(result || !count->top) {
+    folder_size_close(count);
+    if(!result) errno = ENOTDIR;
+    return send_json_error(conn, MHD_HTTP_BAD_REQUEST, NULL);
+  }
+  struct MHD_Response *resp = MHD_create_response_from_callback(
+    MHD_SIZE_UNKNOWN, 1024, folder_size_read, count, folder_size_close);
+  if(!resp) {
+    folder_size_close(count);
+    return MHD_NO;
+  }
+  MHD_add_response_header(resp, MHD_HTTP_HEADER_CONTENT_TYPE, "application/x-ndjson");
+  enum MHD_Result ret = websrv_queue_response(conn, MHD_HTTP_OK, resp);
+  MHD_destroy_response(resp);
+  return ret;
 }
 
 static int
 count_transfer_source(file_task_t *task, const char *src, const char *dst,
                        unsigned long long *total, size_t *files, size_t *dirs) {
   if(!net_path(src) && !net_path(dst))
-    return count_path_bytes(task, src, src, total, files, dirs, NULL);
+    return count_task_path_bytes(task, src, NULL, total, files, dirs);
   struct stat source, target;
   char temp[PATH_MAX], marker_target[PATH_MAX], name[96];
   if(lstat(src, &source)) return -1;
@@ -408,7 +492,7 @@ count_transfer_source(file_task_t *task, const char *src, const char *dst,
     }
     /* A target marker visible during the existing source walk proves overlap,
        even when different protocols/roots hide the underlying file identity. */
-    if(!result) result = count_path_bytes(task, src, src, total, files, dirs, name);
+    if(!result) result = count_task_path_bytes(task, src, name, total, files, dirs);
   }
   int error = errno;
   if(unlink(temp) && !result) return -1;
@@ -1129,7 +1213,7 @@ task_worker(void *arg) {
         size_t files_before = task->file_count;
         size_t dirs_before = task->dir_count;
 
-        if(count_task_path_bytes(task, task->srcs[i], task->srcs[i],
+        if(count_task_path_bytes(task, task->srcs[i], NULL,
                                  &ignored_bytes, &task->file_count,
                                  &task->dir_count)) {
           ret = -1;
@@ -2170,6 +2254,11 @@ enum MHD_Result
 filemgr_api_request(struct MHD_Connection *conn, const char *url,
                     const char *method, const char *body, size_t body_size) {
   if(!strcmp(url, "/api/list")) return api_list(conn);
+  if(!strcmp(url, "/api/folder-size")) {
+    return strcmp(method, MHD_HTTP_METHOD_GET) ?
+      send_json_error(conn, MHD_HTTP_METHOD_NOT_ALLOWED, "invalid method") :
+      api_folder_size(conn);
+  }
   if(!strcmp(url, "/api/tasks")) return api_tasks(conn);
   if(!strcmp(url, "/api/space")) return api_space(conn);
   if(!strcmp(url, "/api/smb/shares")) {
