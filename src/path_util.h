@@ -6,6 +6,7 @@
 #include <microhttpd.h>
 
 void trim_whitespace(char *text);
+unsigned long long hash_bytes(const void *data, size_t size);
 char *query_value(struct MHD_Connection *conn, const char *key);
 char *header_value(struct MHD_Connection *conn, const char *key);
 char *request_value(struct MHD_Connection *conn, const char *header,

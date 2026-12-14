@@ -240,24 +240,28 @@ body {
   transform: translateX(-50%);
 }
 
-#exitBtn,
-#fullscreenBtn {
+.window-actions {
   position: absolute;
   top: 50%;
-  margin-left: 0;
+  right: 18px;
+  display: flex;
   transform: translateY(-50%);
 }
 
-#exitBtn {
-  right: 18px;
+.window-actions button:not([hidden]) + button {
+  margin-left: 10px;
 }
 
+#settingsBtn,
 #fullscreenBtn {
-  right: 52px;
   background-image: url("/icon-fullscreen.png");
   background-repeat: no-repeat;
   background-position: center;
   background-size: 16px 16px;
+}
+
+#settingsBtn {
+  background-image: url("/icon-settings.png");
 }
 
 #fullscreenBtn.restore {
@@ -1331,6 +1335,15 @@ input[type="checkbox"] {
   margin: 0 12px 0 0;
 }
 
+.settings-panel {
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+}
+
+.settings-panel .permission-title {
+  margin-bottom: 26px;
+}
+
 .permission-actions {
   display: flex;
 }
@@ -1712,17 +1725,9 @@ input[type="checkbox"] {
     line-height: 42px;
   }
 
-  #exitBtn,
-  #fullscreenBtn {
+  .window-actions {
     top: 21px;
-  }
-
-  #exitBtn {
     right: 10px;
-  }
-
-  #fullscreenBtn {
-    right: 44px;
   }
 
   .toolbar {

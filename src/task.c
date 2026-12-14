@@ -93,7 +93,8 @@ remove_finished_tasks_locked(void) {
     file_task_t *task = *link;
 
     if(task_is_active(task) || task->active_streams ||
-       (((task->op == TASK_DOWNLOAD && !task->reported) || task->op == TASK_UPLOAD) &&
+       (((task->op == TASK_DOWNLOAD && (!task->reported || task->cancel_requested)) ||
+         task->op == TASK_UPLOAD) &&
         now - task->updated_at < TRANSFER_RESULT_RETENTION_SECONDS) ||
        (task->op == TASK_PKG_INSTALL && !task->reported)) {
       link = &task->next;

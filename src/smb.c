@@ -1,4 +1,5 @@
 #include "smb.h"
+#include "settings.h"
 #include "remote.h"
 #include "ntfs.h"
 #include "filemgr_internal.h"
@@ -149,11 +150,6 @@ invalid:
   return -1;
 }
 
-static const char *config_dir(void) {
-  const char *override = getenv("WFM_CONFIG_DIR");
-  return override && override[0] ? override : "/data/wfm/config";
-}
-
 static int save_config(int local);
 
 static void trim_local_path(char *path) {
@@ -234,48 +230,20 @@ static void load_config(void) {
     if((migrate & (1 << kind)) && save_config(kind)) config_error = errno;
 }
 
-static int ensure_config_dir(void) {
-  char dir[PATH_MAX];
-  if(copy_field(dir, sizeof(dir), config_dir(), strlen(config_dir()))) return -1;
-  for(char *p = dir + 1; ; p++) {
-    if(*p && *p != '/') continue;
-    char saved = *p;
-    *p = 0;
-    if(mkdir(dir, 0700) && errno != EEXIST) return -1;
-    *p = saved;
-    if(!saved) break;
+static int write_connections(FILE *file, int kind) {
+  int local=kind==1;
+  for(size_t i = 0; i < connection_count; i++) {
+    smb_address_t *a = &connections[i].address;
+    if(config_kind(a->path)!=kind) continue;
+    if((local ? fprintf(file, "%s\n", a->path) :
+                fprintf(file, "%s\t%s\t%s\n", a->path, a->user, a->domain)) < 0) return -1;
   }
   return 0;
 }
 
 static int save_config(int kind) {
-  char path[PATH_MAX], temp[PATH_MAX];
   static const char *names[]={"smb.conf","custom.conf","ftp.conf","webdav.conf"};
-  const char *name=names[kind];
-  int local=kind==1;
-  if(ensure_config_dir()) return -1;
-  if(snprintf(path, sizeof(path), "%s/%s", config_dir(), name) >= (int)sizeof(path) ||
-     snprintf(temp, sizeof(temp), "%s/%s.tmp", config_dir(), name) >= (int)sizeof(temp)) {
-    errno = ENAMETOOLONG; return -1;
-  }
-  int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-  if(fd < 0) return -1;
-  FILE *file = fdopen(fd, "wb");
-  if(!file) { close(fd); unlink(temp); return -1; }
-  int result = fchmod(fd, 0600);
-  for(size_t i = 0; !result && i < connection_count; i++) {
-    smb_address_t *a = &connections[i].address;
-    if(config_kind(a->path)!=kind) continue;
-    if((local ? fprintf(file, "%s\n", a->path) :
-                fprintf(file, "%s\t%s\t%s\n", a->path, a->user, a->domain)) < 0) result = -1;
-  }
-  if(fflush(file) || fsync(fd)) result = -1;
-  int error = errno;
-  if(fclose(file) && !result) { result = -1; error = errno; }
-  if(!result && rename(temp, path)) { result = -1; error = errno; }
-  if(result) unlink(temp);
-  errno = error;
-  return result;
+  return write_config_file(names[kind], write_connections, kind);
 }
 
 static struct smb2_context *connect_address(const smb_address_t *a) {
@@ -783,6 +751,7 @@ void smb_append_spaces(strbuf_t *json, const char *current, int *first, int refr
     for(size_t i = 0; i < connection_count; i++) {
       saved_smb_t *saved = &connections[i];
       if((saved->address.path[0] == '/') != local) continue;
+      if(!usbntfs_enabled() && usbntfs_path(saved->address.path)) continue;
       int available = usbntfs_path(saved->address.path) ? usbntfs_present(saved->address.path) : saved->available;
       if(!*first) strbuf_append(json, ",");
       *first = 0;

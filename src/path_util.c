@@ -8,6 +8,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+unsigned long long
+hash_bytes(const void *data, size_t size) {
+  const unsigned char *bytes = data;
+  unsigned long long hash = 1469598103934665603ULL;
+  for(size_t i = 0; i < size; i++) {
+    hash ^= bytes[i];
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
 void
 trim_whitespace(char *text) {
   if(!text) return;

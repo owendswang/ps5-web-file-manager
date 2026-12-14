@@ -26,9 +26,12 @@ HOST_PKG_CONFIG ?= pkg-config
 BIN        := web-file-mgr.elf
 LINUX_BIN  := web-file-mgr-linux
 PS5_DEBUG  := $(if $(filter debug,$(MAKECMDGOALS)),1,0)
+WFM_SETTINGS ?= $(if $(filter debug linux,$(MAKECMDGOALS)),1,0)
 PS5_BUILD_DIR := .build-ps5/$(if $(filter debug,$(MAKECMDGOALS)),debug,release)
-PS5_BUILD_BIN := $(PS5_BUILD_DIR)/$(BIN)
+PS5_BUILD_BIN := $(PS5_BUILD_DIR)/settings-$(WFM_SETTINGS)/$(BIN)
+LINUX_BUILD_BIN := .build-linux/settings-$(WFM_SETTINGS)/$(notdir $(LINUX_BIN))
 COMMON_SRCS := src/main.c src/websrv.c src/filemgr.c src/file_response.c src/task.c src/upload.c src/download.c src/text.c src/list.c src/space.c src/fs_util.c src/json_util.c src/path_util.c src/asset.c src/mime.c src/notify.c src/pkg_installer.c src/pkg_info.c src/archive_extract.c src/archive_helper.c src/smb.c src/remote.c src/ntfs.c src/vfs.c src/transfer.c vendor/yxml/yxml.c
+COMMON_SRCS += src/settings.c
 PS5_SRCS    := $(COMMON_SRCS) src/app_installer.c src/browser_patch.c .build-fullscreen/hbc_patch.c
 HEADERS     := $(wildcard src/*.h)
 FULLSCREEN_HEAD := $(shell if test -f vendor/browser-fullscreen/.git; then git -C vendor/browser-fullscreen rev-parse --git-path HEAD; fi)
@@ -67,7 +70,7 @@ GEN_SRCS    := $(patsubst assets/%,gen/%, $(ASSETS:=.c))
 
 CFLAGS := -Oz -flto=thin -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Werror -ffunction-sections -fdata-sections -Isrc -DVERSION_TAG=\"$(VERSION_TAG)\" -DTITLE_ID=\"$(TITLE_ID)\"
 CFLAGS += `$(PKG_CONFIG) libmicrohttpd --cflags`
-CFLAGS += -DWFM_DEBUG=$(PS5_DEBUG)
+CFLAGS += -DWFM_DEBUG=$(PS5_DEBUG) -DWFM_SETTINGS=$(WFM_SETTINGS)
 # Fullscreen release flags: fast native anchors only; live plan & safe scan omitted.
 CFLAGS += -DFULLSCREEN_LIVE_PLAN=0
 CFLAGS += -Ivendor/libsmb2/include
@@ -78,13 +81,13 @@ LDADD  := `$(PKG_CONFIG) libmicrohttpd --libs`
 LDADD  += -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceFsInternalForVsh
 LINUX_CFLAGS := -O2 -flto=auto -Wall -Werror -Isrc -DVERSION_TAG=\"$(VERSION_TAG)\" -DTITLE_ID=\"$(TITLE_ID)\"
 LINUX_CFLAGS += `$(HOST_PKG_CONFIG) libmicrohttpd --cflags`
-LINUX_CFLAGS += -DWFM_DEBUG=1
+LINUX_CFLAGS += -DWFM_DEBUG=1 -DWFM_SETTINGS=$(WFM_SETTINGS)
 LINUX_CFLAGS += -Ivendor/libsmb2/include
 LINUX_CFLAGS += -Ivendor/curl/include -Ivendor/yxml -DCURL_STATICLIB
 LINUX_CFLAGS += -I.build-ntfs/source/include
 LINUX_LDADD := `$(HOST_PKG_CONFIG) libmicrohttpd --libs` -pthread
 
-.PHONY: all debug linux deps linux-deps clean force-ps5-copy
+.PHONY: all debug linux deps linux-deps clean force-copy
 .SECONDARY: .build-smb2/linux/source.stamp .build-smb2/ps5/source.stamp
 
 all: deps $(BIN)
@@ -105,7 +108,7 @@ gen:
 
 clean:
 	rm -rf $(BIN) $(LINUX_BIN) gen
-	rm -rf .build-ps5/release .build-ps5/debug
+	rm -rf .build-ps5/release .build-ps5/debug .build-linux
 	rm -rf .build-smb2
 	rm -rf .build-fullscreen
 	rm -rf .build-curl
@@ -114,7 +117,10 @@ clean:
 gen/%.c: assets/% gen-asset-module.py | gen
 	$(PYTHON) gen-asset-module.py --path $* $< > $@
 
-$(BIN): $(PS5_BUILD_BIN) force-ps5-copy
+$(BIN): $(PS5_BUILD_BIN) force-copy
+	cp $< $@
+
+$(LINUX_BIN): $(LINUX_BUILD_BIN) force-copy
 	cp $< $@
 
 $(PS5_BUILD_BIN): $(PS5_SRCS) $(HEADERS) $(GEN_SRCS) assets/icon0.png assets/param.json Makefile $(SMB2_PS5_LIB) $(CURL_LIB) $(NTFS_LIB) .build-fullscreen/source.stamp
@@ -122,7 +128,8 @@ $(PS5_BUILD_BIN): $(PS5_SRCS) $(HEADERS) $(GEN_SRCS) assets/icon0.png assets/par
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(SMB2_PS5_LIB) $(CURL_LIB) $(NTFS_LIB) $(LDADD)
 	$(STRIP) $@
 
-$(LINUX_BIN): $(LINUX_SRCS) $(HEADERS) $(GEN_SRCS) Makefile $(SMB2_LINUX_LIB) $(CURL_LINUX_LIB) $(NTFS_LINUX_LIB)
+$(LINUX_BUILD_BIN): $(LINUX_SRCS) $(HEADERS) $(GEN_SRCS) Makefile $(SMB2_LINUX_LIB) $(CURL_LINUX_LIB) $(NTFS_LINUX_LIB)
+	@mkdir -p $(dir $@)
 	$(HOST_CC) $(LINUX_CFLAGS) -o $@ $(filter %.c,$^) $(SMB2_LINUX_LIB) $(CURL_LINUX_LIB) $(NTFS_LINUX_LIB) $(LINUX_LDADD)
 	$(HOST_STRIP) $@
 

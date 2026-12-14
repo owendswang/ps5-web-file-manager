@@ -584,15 +584,27 @@ static net_file_t *file_for(int fd) {
   if(!file)errno=EBADF;
   return file;
 }
-typedef struct range_body { unsigned char *data; size_t size,used; off_t offset; int accepted,partial,error; } range_body_t;
+typedef struct range_body {
+  unsigned char *data;
+  size_t size,used;
+  off_t offset;
+  int accepted,partial,error,whole;
+  int (*consume)(void *,const void *,size_t);
+  void *context;
+} range_body_t;
 static size_t range_header(char *data,size_t size,size_t count,void *opaque) {
   range_body_t *body=opaque; size*=count;
   if(size>=5 && !memcmp(data,"HTTP/",5)) {
     char line[80]; size_t n=size<sizeof(line)-1?size:sizeof(line)-1;
     memcpy(line,data,n); line[n]=0;
     int code=0; (void)sscanf(line,"HTTP/%*s %d",&code);
-    body->partial=code==206;
-    body->accepted=code==200 && !body->offset;
+    body->partial=code==206 && !body->consume;
+    body->accepted=code==200 && body->whole;
+  } else if(body->consume && body->accepted && size>15 && !strncasecmp(data,"Content-Length:",15)) {
+    char length[32];
+    size_t n=size-15<sizeof(length)-1?size-15:sizeof(length)-1;
+    memcpy(length,data+15,n); length[n]=0;
+    if(strtoull(length,NULL,10)!=body->size) { body->error=EIO; return 0; }
   } else if(body->partial && size>14 && !strncasecmp(data,"Content-Range:",14)) {
     char line[128]; size_t n=size<sizeof(line)-1?size:sizeof(line)-1;
     memcpy(line,data,n); line[n]=0;
@@ -604,35 +616,58 @@ static size_t range_header(char *data,size_t size,size_t count,void *opaque) {
 }
 static size_t range_write(char *data,size_t size,size_t count,void *opaque) {
   range_body_t *body=opaque; size*=count;
-  if(!body->accepted) { body->error=ENOTSUP; return 0; }
+  if(!body->accepted)return 0;
   if(size>body->size-body->used) { body->error=EIO; return 0; }
-  memcpy(body->data+body->used,data,size); body->used+=size; return size;
+  if(body->consume) {
+    if(size && body->consume(body->context,data,size)) { body->error=errno; return 0; }
+  } else memcpy(body->data+body->used,data,size);
+  body->used+=size; return size;
+}
+static int receive_file(net_file_t *file,range_body_t *body,const char *range) {
+  int ftp=ftp_path(file->path);
+  body->accepted=ftp;
+  body->whole=!body->offset && body->size==(uint64_t)file->st.st_size;
+  curl_easy_setopt(file->curl,CURLOPT_RANGE,range);
+  curl_easy_setopt(file->curl,CURLOPT_WRITEFUNCTION,range_write);
+  curl_easy_setopt(file->curl,CURLOPT_WRITEDATA,body);
+  curl_easy_setopt(file->curl,CURLOPT_HEADERFUNCTION,range_header);
+  curl_easy_setopt(file->curl,CURLOPT_HEADERDATA,body);
+  int result=perform(file->curl,0);
+  if(body->error) { errno=body->error; return -1; }
+  long status=0; curl_easy_getinfo(file->curl,CURLINFO_RESPONSE_CODE,&status);
+  /* Only a rejected REST or an ignored/unsupported Range permits restarting. */
+  if(range && ((ftp && last_curl_error==CURLE_FTP_COULDNT_USE_REST &&
+                (status==500 || status==501 || status==502 || status==504)) ||
+               (!ftp && ((status==200 && !body->whole) || status==501)))) {
+    errno=ESPIPE; return -1;
+  }
+#if WFM_DEBUG
+  if(result || body->used!=body->size)
+    fprintf(stderr,"Remote read: path=%s offset=%lld expected=%zu received=%zu status=%ld curl=%d\n",
+            file->path,(long long)body->offset,body->size,body->used,status,(int)last_curl_error);
+#endif
+  if(result)return -1;
+  if(!body->accepted || body->used!=body->size) { errno=EIO; return -1; }
+  return 0;
+}
+int net_stream_file(int fd,int (*consume)(void *,const void *,size_t),void *context) {
+  net_file_t *file=file_for(fd); if(!file)return -1;
+  range_body_t body={.size=(size_t)file->st.st_size,.consume=consume,.context=context};
+  pthread_mutex_lock(&file->lock);
+  int result=receive_file(file,&body,NULL);
+  pthread_mutex_unlock(&file->lock);
+  return result;
 }
 static ssize_t read_range(net_file_t *file,void *data,size_t size,off_t offset) {
   if(offset>=file->st.st_size)return 0;
   if((uint64_t)size>(uint64_t)(file->st.st_size-offset))size=(size_t)(file->st.st_size-offset);
-  range_body_t body={.data=data,.size=size,.offset=offset,.accepted=ftp_path(file->path)};
+  range_body_t body={.data=data,.size=size,.offset=offset};
   char range[80]; snprintf(range,sizeof(range),"%" PRIu64 "-%" PRIu64,(uint64_t)offset,(uint64_t)offset+size-1);
   if(ftp_path(file->path) && offset+(off_t)size==file->st.st_size)
     snprintf(range,sizeof(range),"%" PRIu64 "-",(uint64_t)offset);
-  curl_easy_setopt(file->curl,CURLOPT_RANGE,range);
-  curl_easy_setopt(file->curl,CURLOPT_WRITEFUNCTION,range_write);
-  curl_easy_setopt(file->curl,CURLOPT_WRITEDATA,&body);
-  curl_easy_setopt(file->curl,CURLOPT_HEADERFUNCTION,range_header);
-  curl_easy_setopt(file->curl,CURLOPT_HEADERDATA,&body);
-  int result=perform(file->curl,0);
-  if(body.error) { errno=body.error; return -1; }
-#if WFM_DEBUG
-  long status=0; curl_easy_getinfo(file->curl,CURLINFO_RESPONSE_CODE,&status);
-  if(result || body.used!=size)
-    fprintf(stderr,"Remote read: path=%s offset=%lld expected=%zu received=%zu status=%ld curl=%d\n",
-            file->path,(long long)offset,size,body.used,status,(int)last_curl_error);
-#endif
-  if(result)return -1;
-  if(body.used!=size) { errno=EIO; return -1; }
-  return (ssize_t)body.used;
+  return receive_file(file,&body,range)?-1:(ssize_t)body.used;
 }
-ssize_t net_pread(int fd,void *data,size_t size,off_t offset) {
+ssize_t net_pread(int fd,void *data,size_t size,off_t offset,int prefetch) {
   net_file_t *file=file_for(fd); if(!file)return -1;
   if(offset<0 || file->writing) { errno=EINVAL; return -1; }
   if(!size)return 0;
@@ -643,7 +678,7 @@ ssize_t net_pread(int fd,void *data,size_t size,off_t offset) {
     memcpy(data,file->cache+(size_t)(offset-file->cache_offset),part); result=(ssize_t)part;
   } else {
     size_t capacity=transfer_use_pipeline((uint64_t)file->st.st_size)?TRANSFER_READ_BUFFER_SIZE:65536;
-    if(size>=capacity)result=read_range(file,data,size,offset);
+    if(!prefetch || size>=capacity)result=read_range(file,data,size,offset);
     else {
       if(!file->cache) { file->cache=malloc(capacity); file->cache_capacity=capacity; }
       if(!file->cache)result=read_range(file,data,size,offset);
@@ -661,7 +696,7 @@ ssize_t net_pread(int fd,void *data,size_t size,off_t offset) {
 }
 ssize_t net_read(int fd,void *data,size_t size) {
   net_file_t *file=file_for(fd); if(!file)return -1;
-  ssize_t result=net_pread(fd,data,size,file->position);
+  ssize_t result=net_pread(fd,data,size,file->position,1);
   if(result>0)file->position+=result;
   return result;
 }

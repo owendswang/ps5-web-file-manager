@@ -24,6 +24,9 @@
 typedef struct file_stream {
   int fd;
   uint64_t start, size, file_size;
+  file_task_t *task;
+  uint64_t sent;
+  int error;
   transfer_reader_t *reader;
   int reader_initialized;
 #if WFM_DEBUG
@@ -35,13 +38,22 @@ typedef struct file_stream {
 static ssize_t
 file_read(void *cls, uint64_t pos, char *buf, size_t max) {
   file_stream_t *stream = cls;
+  if(stream->task && task_cancel_requested(stream->task))
+    return MHD_CONTENT_READER_END_WITH_ERROR;
   if(pos >= stream->size) return MHD_CONTENT_READER_END_OF_STREAM;
   if(max > stream->size - pos) max = (size_t)(stream->size - pos);
   if(!stream->reader_initialized) {
-    stream->reader = transfer_http_reader_start(stream->fd, stream->start + pos, stream->size - pos, stream->file_size, NULL);
+    stream->reader = transfer_http_reader_start(stream->fd, stream->start + pos, stream->size - pos, stream->file_size, stream->task);
     stream->reader_initialized = 1;
   }
   ssize_t len = transfer_read_at(stream->reader, stream->fd, buf, max, stream->start + pos);
+  if(stream->task) {
+    if(len <= 0) stream->error = len < 0 && errno ? errno : EIO;
+    else if(pos + len > stream->sent) {
+      task_update(stream->task, TASK_RUNNING, stream->task->src, pos + len - stream->sent, NULL);
+      stream->sent = pos + len;
+    }
+  }
 #if WFM_DEBUG
   if(stream->trace_pkg) {
     if(len <= 0) {
@@ -74,6 +86,16 @@ file_close(void *cls) {
             (unsigned long long)stream->size, (unsigned long long)stream->start);
 #endif
   close(stream->fd);
+  file_task_t *task = stream->task;
+  if(task) {
+    if(task_cancel_requested(task))
+      task_update(task, TASK_CANCELED, task->src, 0, "canceled");
+    else if(stream->error || stream->sent < stream->size)
+      task_update(task, TASK_FAILED, task->src, 0,
+                  stream->error ? strerror(stream->error) : "client disconnected");
+    else
+      task_update(task, TASK_DONE, task->src, 0, NULL);
+  }
   free(stream);
 }
 
@@ -112,23 +134,35 @@ file_range(const char *range, uint64_t size, uint64_t *start, uint64_t *length) 
 
 static enum MHD_Result
 file_response_open(struct MHD_Connection *conn, const char *path, int fd,
-                   const struct stat *known) {
+                   const struct stat *known, file_task_t *task, const char *version) {
   struct stat st;
   struct MHD_Response *resp;
-  if(fd < 0) {
-    return send_json_error(conn, MHD_HTTP_NOT_FOUND, "file not found");
-  }
   if(known) st = *known;
-  if((!known && fstat(fd, &st)) || !S_ISREG(st.st_mode) || st.st_size < 0) {
-    close(fd);
+  if(fd < 0 || (!known && fstat(fd, &st)) || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    if(fd >= 0) close(fd);
+    if(task) task_update(task, TASK_FAILED, path, 0, "file not found");
     return send_json_error(conn, MHD_HTTP_NOT_FOUND, "file not found");
   }
   uint64_t start = 0, length = (uint64_t)st.st_size;
   const char *range = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, MHD_HTTP_HEADER_RANGE);
   unsigned int status = MHD_HTTP_OK;
   char content_range[100];
+  char etag[128];
+  if(task) {
+    char current[120];
+    download_version(current, sizeof(current), &st);
+    if(version && strcmp(version, current)) {
+      close(fd);
+      task_update(task, TASK_FAILED, path, 0, "file changed");
+      return send_json_error(conn, MHD_HTTP_PRECONDITION_FAILED, "file changed");
+    }
+    snprintf(etag, sizeof(etag), "\"%s\"", current);
+    const char *validator = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "If-Range");
+    if(validator && strcmp(validator, etag)) range = NULL;
+  }
   if(range && file_range(range, (uint64_t)st.st_size, &start, &length)) {
     close(fd);
+    if(task) task_update(task, TASK_FAILED, path, 0, "invalid range");
     resp = MHD_create_response_from_buffer(0, NULL, MHD_RESPMEM_PERSISTENT);
     if(!resp) return MHD_NO;
     snprintf(content_range, sizeof(content_range), "bytes */%llu", (unsigned long long)st.st_size);
@@ -141,10 +175,17 @@ file_response_open(struct MHD_Connection *conn, const char *path, int fd,
   file_stream_t *stream = malloc(sizeof(*stream));
   if(!stream) {
     close(fd);
+    if(task) task_update(task, TASK_FAILED, path, 0, "out of memory");
     return MHD_NO;
   }
-  *stream = (file_stream_t){.fd = fd, .start = start, .size = length,
+  *stream = (file_stream_t){.fd = fd, .start = start, .size = length, .task = task,
     .file_size = (uint64_t)st.st_size};
+  if(task) {
+    pthread_mutex_lock(&g_tasks_lock);
+    task->total = start + length;
+    task->done = start;
+    pthread_mutex_unlock(&g_tasks_lock);
+  }
 #if WFM_DEBUG
   stream->trace_pkg = known && usbntfs_fd(fd);
   if(stream->trace_pkg)
@@ -152,11 +193,17 @@ file_response_open(struct MHD_Connection *conn, const char *path, int fd,
             (unsigned long long)start, (unsigned long long)length,
             (unsigned long long)stream->file_size);
 #endif
-  size_t buffer_size = transfer_use_pipeline(stream->file_size) ? TRANSFER_HTTP_BUFFER_SIZE : 512 * 1024;
+  size_t buffer_size = task || transfer_use_pipeline(stream->file_size) ? TRANSFER_HTTP_BUFFER_SIZE : 512 * 1024;
   if(length < buffer_size) buffer_size = length ? (size_t)length : 1;
   resp = MHD_create_response_from_callback(length, buffer_size, file_read, stream, file_close);
   if(!resp) { file_close(stream); return MHD_NO; }
-  const char *mime = mime_get_type(path);
+  if(task) {
+    char name[PATH_MAX];
+    path_basename_copy(path, name, sizeof(name));
+    add_download_filename_header(resp, name[0] ? name : "download");
+    MHD_add_response_header(resp, "ETag", etag);
+  }
+  const char *mime = task ? "application/octet-stream" : mime_get_type(path);
   if(mime) MHD_add_response_header(resp, MHD_HTTP_HEADER_CONTENT_TYPE, mime);
   MHD_add_response_header(resp, MHD_HTTP_HEADER_ACCEPT_RANGES, "bytes");
   if(range) {
@@ -172,10 +219,15 @@ file_response_open(struct MHD_Connection *conn, const char *path, int fd,
 }
 
 enum MHD_Result
+download_file_response(struct MHD_Connection *conn, file_task_t *task, const char *version) {
+  return file_response_open(conn, task->src, open(task->src, O_RDONLY), NULL, task, version);
+}
+
+enum MHD_Result
 filemgr_fs_request(struct MHD_Connection *conn) {
   if(has_active_task()) return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
   char *path = fs_path_value(query_value(conn, "path"));
-  enum MHD_Result ret = path ? file_response_open(conn, path, open(path, O_RDONLY), NULL) :
+  enum MHD_Result ret = path ? file_response_open(conn, path, open(path, O_RDONLY), NULL, NULL, NULL) :
     send_json_error(conn, MHD_HTTP_NOT_FOUND, "file not found");
   free(path);
   return ret;
@@ -204,5 +256,5 @@ filemgr_pkg_source_request(struct MHD_Connection *conn, const char *url, const c
     close(fd);
     return ret;
   }
-  return file_response_open(conn, name, fd, &st);
+  return file_response_open(conn, name, fd, &st, NULL, NULL);
 }

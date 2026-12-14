@@ -1,6 +1,9 @@
 #include "transfer.h"
 #include "filemgr_internal.h"
 #include "ntfs.h"
+#include "path_util.h"
+#include "remote.h"
+#include "settings.h"
 #include "vfs.h"
 
 #include <errno.h>
@@ -13,6 +16,9 @@
 #endif
 
 #define TRANSFER_READ_SLOTS 3
+#define MIN_PART_SIZE 4096
+#define SAMPLE_BLOCK (64 * 1024)
+#define SAMPLE_TAIL (8 * 1024 * 1024)
 
 struct transfer_reader {
   int fd, stop, done, error, started;
@@ -31,6 +37,119 @@ read_at(int fd, void *data, size_t size, uint64_t offset) {
   ssize_t n;
   do { n = pread(fd, data, size, (off_t)offset); } while(n < 0 && errno == EINTR);
   return n;
+}
+
+int transfer_partial_path(char *part, const char *target, const char *source,
+                          unsigned long long size, unsigned long long modified) {
+  *part = 0;
+  if(!modified || !transfer_use_pipeline(size) || !resume_enabled() || remote_path(target))
+    return 0;
+  char parent[PATH_MAX], name[96], origin[20] = "";
+  const char *base = path_basename(target);
+  if(source) snprintf(origin, sizeof(origin), "c%016llx-", hash_bytes(source, strlen(source)));
+  snprintf(name, sizeof(name), ".wfm-%s%016llx-%llx-%llx.part", origin,
+           hash_bytes(base, strlen(base)), size, modified);
+  if(path_dirname(target, parent, sizeof(parent)) || path_join(part, PATH_MAX, parent, name)) {
+    *part = 0;
+    return 0;
+  }
+  return 1;
+}
+
+static int valid_partial(const struct stat *st, uint64_t size) {
+  return S_ISREG(st->st_mode) && st->st_nlink <= 1 &&
+         st->st_size >= MIN_PART_SIZE && (uint64_t)st->st_size < size;
+}
+
+uint64_t transfer_partial_size(const char *part, uint64_t size) {
+  struct stat st;
+  return *part && !lstat(part, &st) && valid_partial(&st, size) ? (uint64_t)st.st_size : 0;
+}
+
+int transfer_restart_partial(const char *part, uint64_t size) {
+  if(transfer_partial_size(part, size) && unlink(part)) return -1;
+  return open(part, O_WRONLY | O_CREAT | O_EXCL, 0600);
+}
+
+static int read_sample(int fd, char *data, size_t size, uint64_t offset) {
+  while(size) {
+    /* A small FTP/WebDAV probe must not trigger a full read-ahead window. */
+    ssize_t n = net_fd(fd) ? net_pread(fd, data, size, offset, 0) : read_at(fd, data, size, offset);
+    if(n <= 0) { if(!n) errno = EIO; return -1; }
+    data += n;
+    offset += n;
+    size -= n;
+  }
+  return 0;
+}
+
+/* Keep these non-overlapping ranges in sync with uploadSample() in main.js. */
+static int sample_prefix(int fd, uint64_t length, char *data, size_t size, char digest[17]) {
+  if(length == size) {
+    if(read_sample(fd, data, size, 0)) return -1;
+  } else {
+    uint64_t tail = length - SAMPLE_TAIL;
+    uint64_t middle = (length - SAMPLE_BLOCK) / 2;
+    if(middle > tail - SAMPLE_BLOCK) middle = tail - SAMPLE_BLOCK;
+    if(read_sample(fd, data, SAMPLE_BLOCK, 0) ||
+       read_sample(fd, data + SAMPLE_BLOCK, SAMPLE_BLOCK, middle) ||
+       read_sample(fd, data + 2 * SAMPLE_BLOCK, SAMPLE_TAIL, tail)) return -1;
+  }
+  snprintf(digest, 17, "%016llx", hash_bytes(data, size));
+  return 0;
+}
+
+/* Previously written bytes count towards progress but not current write speed. */
+static void credit_prefix(file_task_t *task, uint64_t offset) {
+  pthread_mutex_lock(&g_tasks_lock);
+  task->done += offset;
+  task->speed_sample_done += offset;
+  task->eta_sample_count = task->eta_sample_next = 0;
+  pthread_mutex_unlock(&g_tasks_lock);
+}
+
+int transfer_open_partial(const char *part, uint64_t size, uint64_t offset,
+                          const char *sample, int source, file_task_t *task) {
+  if(!offset) return open(part, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  /* A short prefix can be sampled entirely from zero without ever testing REST.
+     Probe the real offset first so ESPIPE restarts without reading the part. */
+  if(source >= 0 && net_fd(source)) {
+    char byte;
+    if(read_sample(source, &byte, 1, offset)) return -1;
+  }
+  int fd = open(part, O_RDWR | O_NOFOLLOW);
+  if(fd < 0) return -1;
+  struct stat st;
+  if(fstat(fd, &st)) goto fail;
+  if(!valid_partial(&st, size) || (uint64_t)st.st_size != offset) goto mismatch;
+  if(source < 0 && (!sample || strlen(sample) != 16)) goto mismatch;
+  size_t size_to_check = SAMPLE_TAIL + 2 * SAMPLE_BLOCK;
+  if(offset < size_to_check) size_to_check = (size_t)offset;
+  char *data = malloc(size_to_check);
+  if(!data) goto fail;
+  char local[17], original[17];
+  int error = (source >= 0 && sample_prefix(source, offset, data, size_to_check, original)) ||
+              task_cancel_requested(task) || sample_prefix(fd, offset, data, size_to_check, local);
+  free(data);
+  if(error || task_cancel_requested(task)) goto fail;
+  if(strcmp(source >= 0 ? original : sample, local)) goto mismatch;
+  if(lseek(fd, (off_t)offset, SEEK_SET) < 0) goto fail;
+  credit_prefix(task, offset);
+  return fd;
+mismatch:
+  errno = EINVAL;
+fail: {
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+  }
+}
+
+int transfer_checkpoint(int fd, uint64_t written, uint64_t size) {
+  if(written < MIN_PART_SIZE || written >= size) return 0;
+  off_t length = (off_t)written;
+  return !(usbntfs_fd(fd) ? usbntfs_shrink(fd, length) : ftruncate(fd, length)) && !fsync(fd);
 }
 
 static void *
@@ -115,7 +234,8 @@ transfer_reader_create(int fd, uint64_t start, uint64_t size, file_task_t *task)
 
 transfer_reader_t *
 transfer_reader_start(int fd, uint64_t start, uint64_t size, file_task_t *task) {
-  return transfer_use_pipeline(size) ? transfer_reader_create(fd, start, size, task) : NULL;
+  return transfer_use_pipeline(start + size) && size > TRANSFER_READ_BUFFER_SIZE ?
+    transfer_reader_create(fd, start, size, task) : NULL;
 }
 
 transfer_reader_t *
@@ -205,6 +325,12 @@ transfer_prepare_output(int fd, uint64_t size) {
   if(bfs) {
     length -= length % BFS_ALIGNMENT;
     status = sceFsBfsExtendFile(fd, length);
+    /* A rounded-down reservation must never look like a resumable prefix. */
+    if(!status && length != (off_t)size && resume_enabled()) {
+      struct stat st;
+      if(fstat(fd, &st)) return -1;
+      if(st.st_size == length) status = ftruncate(fd, (off_t)size);
+    }
   } else {
     do { status = ftruncate(fd, length); } while(status && errno == EINTR);
   }

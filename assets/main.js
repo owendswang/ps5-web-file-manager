@@ -38,7 +38,6 @@ let downloadFrame = null;
 let downloadQueue = [];
 let downloadAck = 0;
 let uploadXhr = null;
-let uploadTerminalAbort = false;
 let L = {};
 
 const APP_VERSION = "v1.17";
@@ -112,6 +111,14 @@ const uploadFolderEl = document.getElementById("uploadFolder");
 const dropUploadOverlayEl = document.getElementById("dropUploadOverlay");
 const initLoadingEl = document.getElementById("initLoading");
 const exitBtn = document.getElementById("exitBtn");
+const settingsBtn = document.getElementById("settingsBtn");
+const settingsOverlayEl = document.getElementById("settingsOverlay");
+const settingsNtfs = document.getElementById("settingsNtfs");
+const settingsResume = document.getElementById("settingsResume");
+const settingsCloseBtn = document.getElementById("settingsCloseBtn");
+const settingsSaveBtn = document.getElementById("settingsSaveBtn");
+let settings = null;
+let storageSettingsChanged = false;
 const fullscreenBtn = document.getElementById("fullscreenBtn");
 let browserLayoutPending = false;
 const textEditorOverlayEl = document.getElementById("textEditorOverlay");
@@ -228,6 +235,8 @@ function applyStaticText() {
   }
   exitBtn.title = t("exit");
   exitBtn.setAttribute("aria-label", t("exit"));
+  settingsBtn.title = t("settings");
+  settingsBtn.setAttribute("aria-label", settingsBtn.title);
   document.documentElement.classList.toggle("ps5-browser", isPlayStationBrowser());
   fullscreenBtn.hidden = !isPlayStationBrowser();
   updateFullscreenButton();
@@ -316,9 +325,7 @@ async function apiForm(path, params, options) {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(params || {}).toString()
   }, options || {});
-  const data = await (await request(path, null, fetchOptions)).json();
-  if (!data.ok) throw new Error(backendErrorText(data.error_code, data.error_arg, data.error));
-  return data;
+  return api(path, null, fetchOptions);
 }
 
 function decodeFsText(text) {
@@ -549,10 +556,7 @@ function clearTrackedTask() {
     downloadFrame.parentNode.removeChild(downloadFrame);
     downloadFrame = null;
   }
-  if (trackedTask && trackedTask.op === "upload" && uploadXhr) {
-    uploadTerminalAbort = true;
-    uploadXhr.abort();
-  }
+  if (trackedTask && trackedTask.op === "upload" && uploadXhr) uploadXhr.abort();
   trackedTask = null;
 }
 
@@ -600,22 +604,15 @@ function handleTerminalTask(task) {
     }
     return false;
   }
-  if (task.op === "pkg_install") {
-    if (task.state === "failed") {
-      const message = taskFailureMessage(task);
-      setStatus(message);
-      alert(message);
-    }
-    return false;
-  }
   if (task.state === "failed") {
     if (task.op === "download") downloadQueue = [];
-    clearTrackedTask();
+    if (task.op !== "pkg_install") clearTrackedTask();
     const message = taskFailureMessage(task);
     setStatus(message);
     alert(message);
     return false;
   }
+  if (task.op === "pkg_install") return false;
   if (task.state === "canceled") {
     if (task.op === "download") downloadQueue = [];
     clearTrackedTask();
@@ -762,7 +759,7 @@ function historyBlocked() {
     !contentLoadingEl.hidden || contentEl.classList.contains("loading") ||
     !textEditorOverlayEl.hidden || !imagePreviewOverlayEl.hidden ||
     !pkgInfoOverlayEl.hidden || !permissionOverlayEl.hidden ||
-    !extractOverlayEl.hidden || !aboutOverlayEl.hidden);
+    !extractOverlayEl.hidden || !aboutOverlayEl.hidden || !settingsOverlayEl.hidden);
 }
 
 function savePath(path) {
@@ -1438,6 +1435,55 @@ function closeAbout() {
   versionEl.focus();
 }
 
+function showSettingsValues() {
+  settingsNtfs.checked = settings.ntfs;
+  settingsResume.checked = settings.resume;
+}
+
+function syncSettings(next) {
+  if (!next || (settings && next.ntfs === settings.ntfs && next.resume === settings.resume)) return;
+  if (settings && next.ntfs !== settings.ntfs) storageSettingsChanged = true;
+  settings = next;
+  if (!settingsOverlayEl.hidden) showSettingsValues();
+}
+
+async function refreshStorageSettings() {
+  if (!settings || backgroundInteractionLocked()) return;
+  if (!settings.ntfs && isNtfsPath(cwd)) {
+    taskRefreshPath = "/";
+    await load("/", true, false, false, "replace");
+  } else if (storageSettingsChanged) {
+    await refreshSpaces();
+  }
+  storageSettingsChanged = false;
+}
+
+function closeSettings() {
+  if (settingsSaveBtn.disabled) return;
+  settingsOverlayEl.hidden = true;
+  setModalBackgroundLocked(false);
+  settingsBtn.focus();
+}
+
+async function saveSettings() {
+  if (settingsSaveBtn.disabled) return;
+  const controls = [settingsNtfs, settingsResume, settingsCloseBtn, settingsSaveBtn];
+  for (const el of controls) el.disabled = true;
+  try {
+    const data = await apiForm("/api/settings", {
+      ntfs: Number(settingsNtfs.checked), resume: Number(settingsResume.checked)
+    });
+    syncSettings(data.settings);
+  } catch (err) {
+    alert(err.message);
+    return;
+  } finally {
+    for (const el of controls) el.disabled = false;
+  }
+  closeSettings();
+  await refreshStorageSettings();
+}
+
 function addPkgInfoRow(name, value) {
   if (value === undefined || value === null || String(value) === "") return;
   const row = document.createElement("div");
@@ -2104,6 +2150,7 @@ function updateButtons() {
   nameFilterBtn.disabled = locked;
   setActionAvailability(parentBtn, locked, parentPath(cwd) === cwd);
   exitBtn.disabled = locked;
+  settingsBtn.disabled = locked || !settings;
   fullscreenBtn.disabled = locked;
   const visibleCount = visibleEntries().length;
   selectAllEl.checked = visibleCount > 0 && items.length === visibleCount;
@@ -2795,6 +2842,11 @@ function renderTaskPath(element, path) {
     (right ? path.slice(-right) : "");
 }
 
+function confirmResume(op) {
+  return confirm(t("resumeConfirm") + (op === "move" ? "\n" + t("resumeMoveWarning") : "") +
+    "\n" + t("resumeChoices"));
+}
+
 async function actionPaste() {
   if (busy || loadingPath || !clipboard || clipboard.items.length === 0) return;
   const op = clipboard.op;
@@ -2933,13 +2985,14 @@ function renderTasks(tasks) {
   cancel.disabled = task.cancel_requested;
   bindPress(cancel, () => {
     if (confirm(t("cancelTaskConfirm", { label: opLabel(task.op) }))) {
-      requestTaskCancel(task.id);
+      // Keep sampling until the backend accepts an upload cancellation.
+      if (task.op !== "upload") requestTaskCancel(task.id);
       api("/api/cancel", { id: task.id }).then(() => {
-        if (task.op !== "upload") return pollTasks();
-        if (uploadXhr) uploadXhr.abort();
-        return api("/api/upload/finish", { task_id: task.id })
-          .catch(() => {})
-          .then(pollTasks);
+        if (task.op === "upload" && trackedTask && trackedTask.id === task.id) {
+          trackedTask.cancelRequested = true;
+          if (uploadXhr) uploadXhr.abort();
+        }
+        return pollTasks();
       }).catch(err => {
         if (trackedTask && trackedTask.id === task.id) trackedTask.cancelRequested = false;
         setStatus(t("cancelFailed", { error: err.message }));
@@ -2956,9 +3009,11 @@ function renderTasks(tasks) {
 
 async function pollTasksOnce() {
   const trackedIdAtStart = trackedTask ? trackedTask.id : 0;
+  const settingsAtStart = settings;
   try {
     const acknowledgeDownload = downloadAck;
     const data = await api("/api/tasks", acknowledgeDownload ? { download_ack: acknowledgeDownload } : undefined);
+    if (!settingsSaveBtn.disabled && settings === settingsAtStart) syncSettings(data.settings);
     if (downloadAck === acknowledgeDownload) downloadAck = 0;
     if ((trackedTask ? trackedTask.id : 0) !== trackedIdAtStart) {
       setTimeout(pollTasks, 0);
@@ -2985,6 +3040,15 @@ async function pollTasksOnce() {
       if (trackedTask && trackedTask.id === task.id) {
         sawTrackedTask = true;
         if (task.cancel_requested) trackedTask.cancelRequested = true;
+        if (task.resume_pending && !trackedTask.cancelRequested) {
+          if (!trackedTask.resumeDecision)
+            trackedTask.resumeDecision = confirmResume(task.op) ? "resume" : "restart";
+          await api("/api/" + trackedTask.resumeDecision, { id: task.id });
+        }
+        if (task.range_fallback && !trackedTask.rangeNotified && !task.cancel_requested && task.state !== "failed") {
+          trackedTask.rangeNotified = true;
+          alert(t("resumeUnavailable"));
+        }
         if (trackedTask.state === task.state) continue;
         trackedTask.state = task.state;
         completedDownload = task.op === "download" && task.state === "done";
@@ -3015,6 +3079,7 @@ async function pollTasksOnce() {
       clearSelection(false);
       if (!await load(taskRefreshPath || cwd, false) && !loadingPath) await refreshSpaces();
     }
+    if (settings) await refreshStorageSettings();
     if (completion && completion.id !== lastCompletionId && !busy && overlayEl.hidden) {
       if (!document.hidden) await nextPaint();
       if (busy || !overlayEl.hidden) return;
@@ -3102,6 +3167,8 @@ async function startDownload(items) {
     downloadFrame = document.createElement("iframe");
     downloadFrame.hidden = true;
     downloadFrame.src = "/api/download?id=" + encodeURIComponent(data.task_id);
+    if (data.version) downloadFrame.src += "&v=" + encodeURIComponent(data.version) +
+      "&path=" + encodeURIComponent(items[0].path);
     document.body.appendChild(downloadFrame);
     setStatus(t("downloadStarted", { name: itemTitle(items) }));
   } catch (err) {
@@ -3118,26 +3185,61 @@ function uploadRelativeName(file) {
 }
 
 function uploadConflicts(rels) {
-  const names = {};
+  const names = new Set(entries.map(displayName));
   const conflicts = [];
-  for (const item of entries) names[item.name] = true;
   for (const rel of rels) {
     const top = rel.split("/")[0];
-    if (names[top] && conflicts.indexOf(top) < 0) conflicts.push(top);
+    if (names.delete(top)) conflicts.push(top);
   }
   return conflicts;
 }
 
-function uploadFileRequest(taskId, file, rel, overwrite, index) {
+function uploadModified(file) {
+  return (!settings || settings.resume) && file.arrayBuffer && file.lastModified || 0;
+}
+
+async function uploadSample(taskId, file, offset) {
+  // Match sample_prefix() and hash_bytes(). Split the 64-bit multiply by 2^40 + 435.
+  const block = 64 * 1024;
+  const tail = offset - 8 * 1024 * 1024;
+  const middle = Math.min(Math.floor((offset - block) / 2), tail - block);
+  const ranges = tail <= 2 * block ? [[0, offset]] :
+    [[0, block], [middle, middle + block], [tail, offset]];
+  let hi = 0x14650fb0, lo = 0x739d0383;
+  for (const [start, end] of ranges) {
+    for (let at = start; at < end; at += 1024 * 1024) {
+      const bytes = new Uint8Array(await file.slice(at, Math.min(end, at + 1024 * 1024)).arrayBuffer());
+      if (!trackedTask || trackedTask.id !== taskId || trackedTask.cancelRequested)
+        throw new DOMException("aborted", "AbortError");
+      for (let i = 0; i < bytes.length; i++) {
+        lo ^= bytes[i];
+        const carry = ((lo >>> 16) * 435 + (((lo & 65535) * 435) >>> 16)) >>> 16;
+        hi = (Math.imul(hi, 435) + (lo << 8) + carry) | 0;
+        lo = Math.imul(lo, 435);
+      }
+    }
+  }
+  return (hi >>> 0).toString(16).padStart(8, "0") + (lo >>> 0).toString(16).padStart(8, "0");
+}
+
+async function uploadFileRequest(taskId, file, rel, overwrite, index, offset) {
+  const sample = offset ? await uploadSample(taskId, file, offset) : "";
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     uploadXhr = xhr;
     xhr.open("POST", "/api/upload-file", true);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.setRequestHeader("X-WFM-Task-ID", String(taskId));
+    xhr.setRequestHeader("X-WFM-Index", String(index));
     xhr.setRequestHeader("X-WFM-Path", encodeURIComponent(cwd));
     xhr.setRequestHeader("X-WFM-Rel", encodeURIComponent(rel));
     xhr.setRequestHeader("X-WFM-Size", String(file.size));
+    if (uploadModified(file))
+      xhr.setRequestHeader("X-WFM-Modified", String(file.lastModified));
+    if (offset) {
+      xhr.setRequestHeader("X-WFM-Offset", String(offset));
+      xhr.setRequestHeader("X-WFM-Sample", sample);
+    }
     xhr.setRequestHeader("X-WFM-Overwrite", overwrite ? "1" : "0");
     xhr.onload = () => {
       uploadXhr = null;
@@ -3169,13 +3271,9 @@ function uploadFileRequest(taskId, file, rel, overwrite, index) {
     };
     xhr.onabort = () => {
       uploadXhr = null;
-      const terminal = uploadTerminalAbort;
-      uploadTerminalAbort = false;
-      const err = new Error("aborted");
-      err.name = terminal ? "TerminalTaskAbort" : "AbortError";
-      reject(err);
+      reject(new DOMException("aborted", "AbortError"));
     };
-    xhr.send(file);
+    xhr.send(offset ? file.slice(offset) : file);
   });
 }
 
@@ -3197,7 +3295,8 @@ async function uploadFiles(files, relativeNames) {
     for (let i = 0; i < list.length; i++) {
       const file = list[i];
       rels.push(relativeNames ? relativeNames[i] : uploadRelativeName(file));
-      sizes.push(String(file.size || 0));
+      const modified = uploadModified(file);
+      sizes.push(String(file.size || 0) + (modified ? ":" + modified : ""));
       total += Number(file.size || 0);
     }
     conflicts = uploadConflicts(rels);
@@ -3214,15 +3313,19 @@ async function uploadFiles(files, relativeNames) {
   try {
     setBusy(true);
     taskRefreshPath = cwd;
-    const task = await apiForm("/api/upload/prepare", {
+    const manifest = {
       path: cwd,
       src: rels[0],
       total,
       count: list.length,
       rels: rels.join("\n"),
-      sizes: sizes.join("\n"),
-      overwrite: overwrite ? "1" : "0"
-    });
+      sizes: sizes.join("\n")
+    };
+    let task = await apiForm("/api/upload/prepare", manifest);
+    if (task.resume_pending) {
+      manifest.resume = confirmResume("upload") ? 1 : 0;
+      task = await apiForm("/api/upload/prepare", manifest);
+    }
     taskId = task.task_id;
     trackTask(taskId, "upload", false);
     await pollTasks();
@@ -3230,31 +3333,21 @@ async function uploadFiles(files, relativeNames) {
       const file = list[i];
       const rel = rels[i];
       setStatus(t("uploadingStatus", { index: i + 1, count: list.length, name: rel }));
-      await uploadFileRequest(taskId, file, rel, overwrite, i + 1);
+      await uploadFileRequest(taskId, file, rel, overwrite, i + 1, task.offsets && task.offsets[i]);
     }
     await api("/api/upload/finish", { task_id: taskId });
     await pollTasks();
     setStatus(t("uploadDone", { count: list.length }));
   } catch (err) {
-    const terminalAbort = err && err.name === "TerminalTaskAbort";
-    const canceled = err && err.name === "AbortError";
-    if (!terminalAbort) {
-      if (taskId) {
-        try {
-          await api("/api/cancel", { id: taskId });
-          await api("/api/upload/finish", { task_id: taskId });
-        } catch (cancelErr) {
-          /* The server may already have moved a failed upload to a terminal state. */
-        }
-      }
-      await pollTasks();
-      if (canceled) {
-        setStatus(t("taskCanceled", { label: opLabel("upload") }));
-      } else {
-        const message = t("uploadFailed", { error: err.message });
-        setStatus(message);
-        alert(message);
-      }
+    // Explicit cancellation and terminal task cleanup already abort the XHR.
+    if (taskId && err.name !== "AbortError") {
+      await api("/api/upload/finish", { task_id: taskId, interrupted: 1 }).catch(() => {});
+    }
+    await pollTasks();
+    if (!taskId && err.name !== "AbortError") {
+      const message = t("uploadFailed", { error: err.message });
+      setStatus(message);
+      alert(message);
     }
   } finally {
     uploadXhr = null;
@@ -3439,6 +3532,15 @@ uploadFilesEl.addEventListener("change", () => uploadFiles(uploadFilesEl.files))
 uploadFolderEl.addEventListener("change", () => uploadFiles(uploadFolderEl.files));
 if (!isPlayStationBrowser()) setupDropUpload();
 exitBtn.addEventListener("click", actionExit);
+settingsBtn.addEventListener("click", () => {
+  if (backgroundInteractionLocked() || !settings) return;
+  setModalBackgroundLocked(true);
+  showSettingsValues();
+  settingsOverlayEl.hidden = false;
+  settingsNtfs.focus();
+});
+settingsCloseBtn.addEventListener("click", closeSettings);
+settingsSaveBtn.addEventListener("click", saveSettings);
 fullscreenBtn.addEventListener("click", actionFullscreen);
 window.addEventListener("resize", updateFullscreenButton);
 versionEl.addEventListener("click", () => {
@@ -3543,6 +3645,10 @@ window.addEventListener("popstate", event => {
   if (holdRemoteRoot) writeHistoryPath(cwd, false, true);
   if (historyBlocked()) {
     writeHistoryPath(cwd, false);
+    if (!settingsOverlayEl.hidden) {
+      closeSettings();
+      return;
+    }
     if (!aboutOverlayEl.hidden) {
       closeAbout();
       return;
@@ -3590,9 +3696,10 @@ document.addEventListener("keydown", event => {
       (event.keyCode >= 37 && event.keyCode <= 40)) {
     document.body.classList.add("keyboard-navigation");
   }
-  const tabOverlay = !aboutOverlayEl.hidden ? aboutOverlayEl : !smbManagerOverlayEl.hidden ? smbManagerOverlayEl : null;
+  const tabOverlay = !settingsOverlayEl.hidden ? settingsOverlayEl :
+    !aboutOverlayEl.hidden ? aboutOverlayEl : !smbManagerOverlayEl.hidden ? smbManagerOverlayEl : null;
   if (tabOverlay && (event.key === "Tab" || event.keyCode === 9)) {
-    const buttons = Array.from(tabOverlay.querySelectorAll("select, button:not(:disabled)"))
+    const buttons = Array.from(tabOverlay.querySelectorAll("select, input:not(:disabled), button:not(:disabled)"))
       .filter(button => button.offsetParent !== null);
     if (!buttons.length) { event.preventDefault(); return; }
     const first = buttons[0];
@@ -3609,7 +3716,8 @@ document.addEventListener("keydown", event => {
   }
   if (event.key !== "Escape" && event.keyCode !== 27) return;
   let handled = true;
-  if (!aboutOverlayEl.hidden) closeAbout();
+  if (!settingsOverlayEl.hidden) closeSettings();
+  else if (!aboutOverlayEl.hidden) closeAbout();
   else if (!smbManagerOverlayEl.hidden) closeSmbManager();
   else if (!extractOverlayEl.hidden) closeExtractDialog();
   else if (!permissionOverlayEl.hidden) requestClosePermissionDialog();
@@ -3629,6 +3737,7 @@ document.querySelector("thead").addEventListener("click", event => {
   if (target && target.getAttribute("data-sort")) setSort(target.getAttribute("data-sort"));
 });
 for (const [overlay, close] of [
+  [settingsOverlayEl, closeSettings],
   [aboutOverlayEl, closeAbout],
   [smbManagerOverlayEl, closeSmbManager],
   [textEditorOverlayEl, requestCloseTextEditor],

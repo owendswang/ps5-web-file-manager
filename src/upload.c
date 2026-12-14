@@ -14,6 +14,7 @@
 #include "json_util.h"
 #include "ntfs.h"
 #include "path_util.h"
+#include "settings.h"
 #include "vfs.h"
 #include "transfer.h"
 
@@ -35,14 +36,15 @@ typedef struct upload_context {
   pthread_mutex_t writer_mutex;
   pthread_cond_t writer_cond;
   char temp[PATH_MAX];
+  int resumable;
   char target[PATH_MAX];
   unsigned long long expected;
   unsigned long long written;
   int failed;
   int error;
-  int task_done;
   const char *stage;
   const char *ntfs_error;
+  const char *resume_error;
   char error_message[256];
 } upload_context_t;
 
@@ -211,21 +213,24 @@ finish_upload_task_locked(file_task_t *task, task_state_t state, const char *cur
 
 static void
 finish_upload_context_error(upload_context_t *ctx) {
+  ctx->failed = 1;
   if(!ctx->ntfs_error) ctx->ntfs_error = usbntfs_error();
-  /* No worker may update task progress after a terminal error is published. */
+  /* Keep the task slot until the writer and temporary file are both gone. */
   upload_writer_stop(ctx, 0);
-  if(!ctx->task || ctx->task_done) {
-    return;
+  if(ctx->fd >= 0) {
+    close(ctx->fd);
+    ctx->fd = -1;
   }
+  if(ctx->temp[0]) unlink(ctx->temp);
   upload_error_message(ctx);
+  if(!ctx->task) return;
   pthread_mutex_lock(&g_tasks_lock);
   finish_upload_task_locked(ctx->task,
                      ctx->error == ECANCELED ? TASK_CANCELED : TASK_FAILED,
-                     ctx->target[0] ? ctx->target : ctx->task->current,
+                     ctx->target[0] ? ctx->target : NULL,
                      ctx->error == ECANCELED ? "canceled" : ctx->error_message,
-                     ctx->ntfs_error);
+                     ctx->resume_error ? ctx->resume_error : ctx->ntfs_error);
   pthread_mutex_unlock(&g_tasks_lock);
-  ctx->task_done = 1;
 }
 
 static file_task_t *
@@ -246,19 +251,18 @@ upload_task_from_conn_locked(struct MHD_Connection *conn) {
 }
 
 static int
-check_upload_manifest_space(const char *base, const char *rels,
-                            const char *sizes, unsigned long long fallback_total,
+check_upload_manifest_space(const char *base, char *rels,
+                            char *sizes, unsigned long long fallback_total,
+                            strbuf_t *offsets,
                             char *error, size_t error_size,
                             char *code, size_t code_size,
                             char *arg, size_t arg_size) {
-  char *rels_copy = NULL;
-  char *sizes_copy = NULL;
   char *rel;
   char *size_text;
   char *rel_save;
   char *size_save;
   unsigned long long available;
-  int ret = -1;
+  size_t index = 0;
 
   if(!rels || !sizes) {
     return check_target_space(base, fallback_total, error, error_size,
@@ -270,13 +274,8 @@ check_upload_manifest_space(const char *base, const char *rels,
     snprintf(arg, arg_size, "%s", base);
     return -1;
   }
-  if(!(rels_copy = strdup(rels)) || !(sizes_copy = strdup(sizes))) {
-    errno = ENOMEM;
-    goto done;
-  }
-
-  rel = strtok_r(rels_copy, "\n", &rel_save);
-  size_text = strtok_r(sizes_copy, "\n", &size_save);
+  rel = strtok_r(rels, "\n", &rel_save);
+  size_text = strtok_r(sizes, "\n", &size_save);
   while(rel || size_text) {
     char target[PATH_MAX];
     unsigned long long size;
@@ -286,10 +285,20 @@ check_upload_manifest_space(const char *base, const char *rels,
       snprintf(code, code_size, "invalid_path");
       snprintf(arg, arg_size, "%s", rel ? rel : "");
       errno = EINVAL;
-      goto done;
+      return -1;
     }
 
-    size = strtoull(size_text, NULL, 10);
+    char *end;
+    size = strtoull(size_text, &end, 10);
+    char part[PATH_MAX];
+    unsigned long long offset;
+    if(*end == ':' && transfer_partial_path(part, target, NULL, size, strtoull(end + 1, NULL, 10)) &&
+       (offset = transfer_partial_size(part, size))) {
+      if(strbuf_printf(offsets, "%s\"%zu\":%llu", offsets->len ? "," : "",
+                       index, offset)) return -1;
+      size -= offset;
+    }
+    index++;
     if(available < size) {
       snprintf(error, error_size,
                "not enough target space, required %llu bytes, available %llu bytes",
@@ -297,7 +306,7 @@ check_upload_manifest_space(const char *base, const char *rels,
       snprintf(code, code_size, "no_space");
       snprintf(arg, arg_size, "%llu,%llu", size, available);
       errno = ENOSPC;
-      goto done;
+      return -1;
     }
 
     available -= size;
@@ -306,12 +315,7 @@ check_upload_manifest_space(const char *base, const char *rels,
     size_text = strtok_r(NULL, "\n", &size_save);
   }
 
-  ret = 0;
-
-done:
-  free(rels_copy);
-  free(sizes_copy);
-  return ret;
+  return 0;
 }
 
 enum MHD_Result
@@ -323,57 +327,55 @@ api_upload_prepare(struct MHD_Connection *conn, const char *body,
   char *count_text = body_form_value(body, body_size, "count");
   char *rels = body_form_value(body, body_size, "rels");
   char *sizes = body_form_value(body, body_size, "sizes");
-  char *overwrite = body_form_value(body, body_size, "overwrite");
-  file_task_t *task = calloc(1, sizeof(*task));
+  enum MHD_Result result;
   strbuf_t b = {0};
+  strbuf_t offsets = {0};
   unsigned long long total = total_text ? strtoull(total_text, NULL, 10) : 0;
   size_t count = count_text ? (size_t)strtoull(count_text, NULL, 10) : 0;
   char error[128] = {0};
   char code[64] = {0};
   char arg[PATH_MAX + 96] = {0};
 
-  if(!task) {
-    free(path); free(src); free(total_text); free(count_text);
-    free(rels); free(sizes); free(overwrite);
-    return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
-  }
+  free(total_text);
+  free(count_text);
   if(!path || !src || !count) {
-    free_task(task);
-    free(path); free(src); free(total_text); free(count_text);
-    free(rels); free(sizes); free(overwrite);
-    return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid path");
+    result = send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid path");
+    goto done;
   }
 
-  pthread_mutex_lock(&g_tasks_lock);
-  remove_finished_tasks_locked();
-  if(has_active_task_locked()) {
-    pthread_mutex_unlock(&g_tasks_lock);
-    free_task(task);
-    free(path); free(src); free(total_text); free(count_text);
-    free(rels); free(sizes); free(overwrite);
-    return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
-  }
-  pthread_mutex_unlock(&g_tasks_lock);
+  int resume = resume_enabled();
+  if(has_active_task()) goto busy;
 
   if(usbntfs_path(path) && usbntfs_access(path, W_OK)) {
-    free_task(task);
-    free(path); free(src); free(total_text); free(count_text);
-    free(rels); free(sizes); free(overwrite);
-    return send_json_error(conn, MHD_HTTP_FORBIDDEN, NULL);
+    result = send_json_error(conn, MHD_HTTP_FORBIDDEN, NULL);
+    goto done;
   }
-  if(check_upload_manifest_space(path, rels, sizes, total, error, sizeof(error),
+  if(check_upload_manifest_space(path, rels, sizes, total, &offsets, error, sizeof(error),
                                  code, sizeof(code), arg, sizeof(arg))) {
-    free_task(task);
-    free(path); free(src); free(total_text); free(count_text);
-    free(rels); free(sizes); free(overwrite);
-    return send_json_error_detail(conn,
-                                  errno == ENOSPC ? MHD_HTTP_INSUFFICIENT_STORAGE :
-                                  MHD_HTTP_INTERNAL_SERVER_ERROR,
-                                  error[0] ? error : NULL,
-                                  code[0] ? code : NULL,
-                                  arg[0] ? arg : NULL);
+    result = send_json_error_detail(conn,
+        errno == ENOSPC ? MHD_HTTP_INSUFFICIENT_STORAGE : MHD_HTTP_INTERNAL_SERVER_ERROR,
+        error[0] ? error : NULL, code[0] ? code : NULL, arg[0] ? arg : NULL);
+    goto done;
   }
 
+  /* Don't reserve the single task slot while the user decides. */
+  resume_action_t action = RESUME_UNDECIDED;
+  if(offsets.len) {
+    char *answer = body_form_value(body, body_size, "resume");
+    if(answer && !strcmp(answer, "1")) action = RESUME_CONTINUE;
+    if(answer && !strcmp(answer, "0")) action = RESUME_RESTART;
+    free(answer);
+    if(!action) {
+      strbuf_append(&b, "{\"ok\":true,\"resume_pending\":true}");
+      goto reply;
+    }
+  }
+  file_task_t *task = calloc(1, sizeof(*task));
+  if(!task) {
+    result = send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
+    goto done;
+  }
+  task->resume_action = action;
   task->op = TASK_UPLOAD;
   task->state = TASK_RUNNING;
   task->src_count = count;
@@ -387,31 +389,49 @@ api_upload_prepare(struct MHD_Connection *conn, const char *body,
 
   pthread_mutex_lock(&g_tasks_lock);
   remove_finished_tasks_locked();
-  if(has_active_task_locked()) {
+  if(has_active_task_locked() || resume != resume_enabled()) {
     pthread_mutex_unlock(&g_tasks_lock);
     free_task(task);
-    free(path); free(src); free(total_text); free(count_text);
-    free(rels); free(sizes); free(overwrite);
-    return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
+    goto busy;
   }
   task->id = g_next_task_id++;
   task->next = g_tasks;
   g_tasks = task;
   pthread_mutex_unlock(&g_tasks_lock);
 
-  free(path); free(src); free(total_text); free(count_text);
-  free(rels); free(sizes); free(overwrite);
-  strbuf_printf(&b, "{\"ok\":true,\"task_id\":%lu}", task->id);
-  return send_buffer(conn, MHD_HTTP_OK, b.data, "application/json");
+  strbuf_printf(&b, "{\"ok\":true,\"task_id\":%lu,\"offsets\":{%s}}",
+                task->id, action == RESUME_CONTINUE ? offsets.data : "");
+reply:
+  result = send_buffer(conn, MHD_HTTP_OK, b.data, "application/json");
+  goto done;
+busy:
+  result = send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
+done:
+  free(path); free(src); free(rels); free(sizes);
+  free(offsets.data);
+  return result;
+}
+
+/* A concurrent /finish must let the live stream finish its own cleanup. */
+static void
+finish_idle_upload_locked(file_task_t *task, const char *interrupted_path, int saved) {
+  if(task->active_streams) return;
+  if(task->cancel_requested) {
+    finish_upload_task_locked(task, TASK_CANCELED,
+                             task->current[0] ? NULL : task->src, "canceled", NULL);
+  } else if(interrupted_path) {
+    finish_upload_task_locked(task, TASK_FAILED, interrupted_path, "client disconnected",
+                              saved ? "upload_interrupted" : NULL);
+  }
 }
 
 enum MHD_Result
 api_upload_finish(struct MHD_Connection *conn) {
+  const char *interrupted = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "interrupted");
   pthread_mutex_lock(&g_tasks_lock);
   file_task_t *task = upload_task_from_conn_locked(conn);
-  if(task && task_is_active(task) && task->cancel_requested) {
-    finish_upload_task_locked(task, TASK_CANCELED,
-                             task->current[0] ? task->current : task->src, "canceled", NULL);
+  if(task) {
+    finish_idle_upload_locked(task, interrupted && !strcmp(interrupted, "1") ? task->src : NULL, 0);
   }
   unsigned int status = !task ? MHD_HTTP_NOT_FOUND :
                         task->state == TASK_DONE ? MHD_HTTP_OK : MHD_HTTP_CONFLICT;
@@ -429,6 +449,10 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
   char *rel = request_value(conn, "X-WFM-Rel", "rel");
   char *overwrite = request_value(conn, "X-WFM-Overwrite", "overwrite");
   char *size_text = request_value(conn, "X-WFM-Size", "size");
+  const char *modified = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-WFM-Modified");
+  const char *index = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-WFM-Index");
+  const char *start = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-WFM-Offset");
+  unsigned long long offset = start ? strtoull(start, NULL, 10) : 0;
   file_task_t *task;
   char **checked_dirs = NULL;
   size_t checked_dir_count = 0;
@@ -451,7 +475,8 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
   }
   pthread_mutex_lock(&g_tasks_lock);
   task = upload_task_from_conn_locked(conn);
-  if(task && !task_is_active(task)) task = NULL;
+  if(task && (!task_is_active(task) || task->active_streams ||
+              (index && strtoull(index, NULL, 10) != task->upload_completed + 1))) task = NULL;
   if(task) task->active_streams++;
   ctx->task = task;
   pthread_mutex_unlock(&g_tasks_lock);
@@ -460,7 +485,8 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     ctx->error = ECANCELED;
     goto fail;
   }
-  if(!task && has_active_task()) {
+  if(!task && (start || index || MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-WFM-Task-ID") ||
+               has_active_task())) {
     ctx->failed = 1;
     ctx->error = EBUSY;
     goto fail;
@@ -501,7 +527,23 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     goto fail;
   }
   ctx->stage = "checking target space";
-  if(check_target_space(ctx->target, ctx->expected, error, sizeof(error),
+  char part[PATH_MAX];
+  ctx->resumable = task && modified && transfer_partial_path(part, ctx->target, NULL,
+                                                          ctx->expected, strtoull(modified, NULL, 10));
+  if(ctx->resumable) MHD_set_connection_option(conn, MHD_CONNECTION_OPTION_TIMEOUT, 180u);
+  const char *length = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Content-Length");
+  int restart = ctx->resumable && task->resume_action == RESUME_RESTART;
+  if((restart && (!length || strtoull(length, NULL, 10) != ctx->expected)) ||
+     (start && (!ctx->resumable || task->resume_action != RESUME_CONTINUE || !offset || start[strspn(start, "0123456789")] ||
+                offset >= ctx->expected || !length ||
+                strtoull(length, NULL, 10) != ctx->expected - offset))) {
+    ctx->failed = 1;
+    ctx->resume_error = "upload_mismatch";
+    ctx->error = EINVAL;
+    goto fail;
+  }
+  uint64_t reclaimed = restart ? transfer_partial_size(part, ctx->expected) : offset;
+  if(check_target_space(ctx->target, ctx->expected - reclaimed, error, sizeof(error),
                         code, sizeof(code), arg, sizeof(arg))) {
     snprintf(ctx->error_message, sizeof(ctx->error_message), "%s",
              error[0] ? error : "not enough target space");
@@ -510,14 +552,25 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     goto fail;
   }
   ctx->stage = "opening temporary file";
-  ctx->fd = open_temp_file(ctx->target, ctx->temp, sizeof(ctx->temp));
+  if(ctx->resumable) {
+    ctx->fd = restart ? transfer_restart_partial(part, ctx->expected) :
+      transfer_open_partial(part, ctx->expected, offset,
+        MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-WFM-Sample"), -1, task);
+    if(ctx->fd >= 0) {
+      strcpy(ctx->temp, part);
+      ctx->written = offset;
+    } else if(offset || errno == EEXIST) ctx->resume_error = "upload_mismatch";
+  } else {
+    ctx->fd = open_temp_file(ctx->target, ctx->temp, sizeof(ctx->temp));
+  }
   if(ctx->fd < 0) {
     ctx->failed = 1;
     ctx->error = errno;
     goto fail;
   }
   ctx->stage = "preallocating temporary file";
-  if(size_text && transfer_prepare_output(ctx->fd, ctx->expected) < 0) {
+  /* Never run empty-file preallocation on a verified prefix. */
+  if(!offset && size_text && transfer_prepare_output(ctx->fd, ctx->expected) < 0) {
     ctx->failed = 1;
     ctx->error = errno;
     goto fail;
@@ -535,14 +588,8 @@ fail:
   free_paths(checked_dirs, checked_dir_count);
   free(base); free(rel); free(overwrite); free(size_text);
   if(ctx->failed) {
+    if(offset) ctx->temp[0] = 0; /* Setup failed before writing the saved prefix. */
     finish_upload_context_error(ctx);
-    if(ctx->fd >= 0) {
-      close(ctx->fd);
-      ctx->fd = -1;
-    }
-    if(ctx->temp[0]) {
-      unlink(ctx->temp);
-    }
     errno = ctx->error ? ctx->error : EIO;
     return -1;
   }
@@ -582,7 +629,6 @@ filemgr_upload_data(void *upload_ctx, const char *data, size_t size) {
 enum MHD_Result
 filemgr_upload_finish(struct MHD_Connection *conn, void *upload_ctx) {
   upload_context_t *ctx = upload_ctx;
-  int ret = -1;
 
   if(!ctx) {
     return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid path");
@@ -595,12 +641,8 @@ filemgr_upload_finish(struct MHD_Connection *conn, void *upload_ctx) {
     goto done;
   }
   ctx->error = upload_writer_stop(ctx, 1);
-  if(ctx->error) {
-    ctx->failed = 1;
-    goto done;
-  }
+  if(ctx->error) goto done;
   if(ctx->task && task_cancel_requested(ctx->task)) {
-    ctx->failed = 1;
     ctx->error = ECANCELED;
     goto done;
   }
@@ -626,6 +668,10 @@ filemgr_upload_finish(struct MHD_Connection *conn, void *upload_ctx) {
     goto done;
   }
   ctx->fd = -1;
+  if(ctx->task && task_cancel_requested(ctx->task)) {
+    ctx->error = ECANCELED;
+    goto done;
+  }
   ctx->stage = "moving temporary file into place";
   if(rename(ctx->temp, ctx->target)) {
     ctx->error = errno;
@@ -643,24 +689,12 @@ filemgr_upload_finish(struct MHD_Connection *conn, void *upload_ctx) {
     }
     pthread_mutex_unlock(&g_tasks_lock);
   }
-  ret = 0;
+  return send_json_ok(conn);
 
 done:
-  if(ret && !ctx->ntfs_error) ctx->ntfs_error = usbntfs_error();
-  upload_writer_stop(ctx, 0);
-  if(ctx->fd >= 0) {
-    close(ctx->fd);
-    ctx->fd = -1;
-  }
-  if(!ret) return send_json_ok(conn);
-  upload_error_message(ctx);
-  if(ctx->temp[0]) {
-    unlink(ctx->temp);
-  }
-  usbntfs_clear_error();
+  finish_upload_context_error(ctx);
 
 report_error:
-  finish_upload_context_error(ctx);
   /* Use this upload's saved error even if teardown touched the disk. */
   usbntfs_clear_error();
   errno = ctx->error ? ctx->error : EIO;
@@ -671,9 +705,23 @@ report_error:
   } else if(already_failed && errno == ENOSPC) {
     status = MHD_HTTP_INSUFFICIENT_STORAGE;
   }
-  const char *code = ctx->ntfs_error ? ctx->ntfs_error : "upload_failed";
+  const char *code = ctx->resume_error ? ctx->resume_error :
+                     ctx->ntfs_error ? ctx->ntfs_error : "upload_failed";
   return send_json_error_detail(conn, status, canceled ? "canceled" : ctx->error_message,
                                 canceled ? NULL : code, ctx->target[0] ? ctx->target : NULL);
+}
+
+/* Only a disconnected client needs a checkpoint. Keep the normal write loop
+ * free of extra I/O, and publish the prefix only after trimming preallocation. */
+static int
+save_partial(upload_context_t *ctx) {
+  int save = ctx->resumable && !ctx->failed && !task_cancel_requested(ctx->task);
+  if(save && ctx->buffered && upload_flush(ctx)) save = 0;
+  if(upload_writer_stop(ctx, save)) save = 0;
+  if(save) save = transfer_checkpoint(ctx->fd, ctx->written, ctx->expected);
+  if(close(ctx->fd)) save = 0;
+  ctx->fd = -1;
+  return save;
 }
 
 void
@@ -683,29 +731,28 @@ filemgr_upload_free(void *upload_ctx) {
   if(!ctx) {
     return;
   }
-  upload_writer_stop(ctx, 0);
-  if(ctx->fd >= 0) {
-    close(ctx->fd);
-    if(ctx->temp[0]) {
+  int disconnected = ctx->fd >= 0;
+  int saved = 0;
+  if(disconnected) {
+    saved = save_partial(ctx);
+    if(!saved && ctx->temp[0]) {
       unlink(ctx->temp);
-    }
-    if(ctx->task && !ctx->task_done) {
-      int canceled = task_cancel_requested(ctx->task);
-      pthread_mutex_lock(&g_tasks_lock);
-      finish_upload_task_locked(ctx->task, canceled ? TASK_CANCELED : TASK_FAILED,
-                         ctx->target[0] ? ctx->target : ctx->task->current,
-                         canceled ? "canceled" : "client disconnected", NULL);
-      pthread_mutex_unlock(&g_tasks_lock);
-      ctx->task_done = 1;
     }
   }
   free(ctx->buffer);
   free(ctx->writer_buffer);
   if(ctx->task) {
     pthread_mutex_lock(&g_tasks_lock);
+    /* Cancellation can arrive while save_partial is publishing the checkpoint. */
+    if(saved && ctx->task->cancel_requested) {
+      pthread_mutex_unlock(&g_tasks_lock);
+      unlink(ctx->temp);
+      pthread_mutex_lock(&g_tasks_lock);
+    }
     if(ctx->task->active_streams) {
       ctx->task->active_streams--;
     }
+    finish_idle_upload_locked(ctx->task, disconnected ? ctx->target : NULL, saved);
     pthread_mutex_unlock(&g_tasks_lock);
   }
   free(ctx);

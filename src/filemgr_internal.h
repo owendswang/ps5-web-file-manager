@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include <microhttpd.h>
@@ -27,6 +28,13 @@ typedef enum task_state {
   TASK_FAILED,
   TASK_CANCELED,
 } task_state_t;
+
+typedef enum {
+  RESUME_UNDECIDED,
+  RESUME_CONTINUE,
+  RESUME_RESTART,
+  RESUME_CANCEL
+} resume_action_t;
 
 typedef struct task_eta_sample {
   unsigned long long done;
@@ -64,6 +72,9 @@ typedef struct file_task {
   unsigned int eta_sample_next;
   unsigned int eta_sample_count;
   int cancel_requested;
+  int resume_pending;
+  resume_action_t resume_action;
+  int range_fallback;
   int reported; /* Terminal state has been included in /api/tasks. */
   unsigned int active_streams;
   time_t created_at;
@@ -131,6 +142,10 @@ enum MHD_Result api_upload_finish(struct MHD_Connection *conn);
 enum MHD_Result api_download_prepare(struct MHD_Connection *conn,
                                      const char *body, size_t body_size);
 enum MHD_Result api_download(struct MHD_Connection *conn);
+void download_version(char *out, size_t size, const struct stat *st);
+enum MHD_Result download_file_response(struct MHD_Connection *conn, file_task_t *task,
+                                       const char *version);
+void add_download_filename_header(struct MHD_Response *resp, const char *name);
 enum MHD_Result api_list(struct MHD_Connection *conn);
 enum MHD_Result api_space(struct MHD_Connection *conn);
 enum MHD_Result api_text(struct MHD_Connection *conn);

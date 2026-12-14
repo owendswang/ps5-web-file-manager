@@ -33,6 +33,14 @@ void transfer_reader_close(transfer_reader_t *reader);
 /* Prepare an empty temporary output. Returns 1 if preallocated, 0 for normal
  * writes, or -1 if the file could not be prepared safely. */
 int transfer_prepare_output(int fd, uint64_t size);
+/* A nonempty part path identifies one resumable local destination. */
+int transfer_partial_path(char *part, const char *target, const char *source,
+                          unsigned long long size, unsigned long long modified);
+uint64_t transfer_partial_size(const char *part, uint64_t size);
+int transfer_restart_partial(const char *part, uint64_t size);
+int transfer_open_partial(const char *part, uint64_t size, uint64_t offset,
+                          const char *sample, int source, struct file_task *task);
+int transfer_checkpoint(int fd, uint64_t written, uint64_t size);
 /* Shared disk/SMB write loop for copies, HTTP uploads and text saves. */
 int transfer_write_all(struct file_task *task, int fd, const char *target,
                        const void *data, size_t size,

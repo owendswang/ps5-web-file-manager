@@ -426,7 +426,7 @@ ssize_t wfm_write(int fd, const void *data, size_t size) {
 }
 ssize_t wfm_pread(int fd, void *data, size_t size, off_t offset) {
   if(usbntfs_fd(fd))return usbntfs_pread(fd,data,size,offset);
-  if(net_fd(fd))return net_pread(fd,data,size,offset);
+  if(net_fd(fd))return net_pread(fd,data,size,offset,1);
   if(offset < 0) { errno = EINVAL; return -1; }
   return wfm_fd_remote(fd) ? remote_io(fd, data, size, offset, 0) : pread(fd, data, size, offset);
 }

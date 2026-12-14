@@ -1,4 +1,5 @@
 #include "filemgr.h"
+#include "settings.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -39,6 +40,8 @@
 
 #define TRANSFER_ALERT_THRESHOLD (10 * 60)
 #define FOLDER_SIZE_INTERVAL_NS 200000000LL
+
+static pthread_cond_t resume_decision = PTHREAD_COND_INITIALIZER;
 
 #ifndef __linux__
 typedef struct shell_ui_uri_param {
@@ -304,12 +307,13 @@ static int chmod_task_path(file_task_t *task, const char *path,
 typedef struct count_dir {
   struct count_dir *parent;
   DIR *dir;
+  char *dst;
   char path[];
 } count_dir_t;
 
 typedef struct {
   count_dir_t *top;
-  unsigned long long bytes;
+  unsigned long long bytes, reused;
   size_t files, dirs;
 } path_count_t;
 
@@ -329,7 +333,13 @@ count_clear(path_count_t *count) {
 }
 
 static int
-count_entry(path_count_t *count, file_task_t *task, const char *path) {
+copy_partial(char *part, const char *src, const char *dst, const struct stat *st) {
+  return transfer_partial_path(part, dst, src, st->st_size,
+                               (uint64_t)st->st_mtime * 1000000000 + st->st_mtim.tv_nsec);
+}
+
+static int
+count_entry(path_count_t *count, file_task_t *task, const char *path, const char *dst) {
   struct stat st;
 
   if(task && task_cancel_requested(task)) {
@@ -342,7 +352,8 @@ count_entry(path_count_t *count, file_task_t *task, const char *path) {
     return -1;
   }
   if(S_ISDIR(st.st_mode)) {
-    count_dir_t *dir = malloc(sizeof(*dir) + strlen(path) + 1);
+    size_t len = strlen(path) + 1;
+    count_dir_t *dir = malloc(sizeof(*dir) + len + (dst ? strlen(dst) + 1 : 0));
     if(!dir) return -1;
     dir->dir = opendir(path);
     if(!dir->dir) {
@@ -350,6 +361,7 @@ count_entry(path_count_t *count, file_task_t *task, const char *path) {
       return -1;
     }
     strcpy(dir->path, path);
+    dir->dst = dst ? strcpy(dir->path + len, dst) : NULL;
     dir->parent = count->top;
     count->top = dir;
     count->dirs++;
@@ -359,6 +371,11 @@ count_entry(path_count_t *count, file_task_t *task, const char *path) {
       return -1;
     }
     count->bytes += st.st_size;
+    if(dst && transfer_use_pipeline(st.st_size)) {
+      char part[PATH_MAX];
+      if(copy_partial(part, path, dst, &st))
+        count->reused += transfer_partial_size(part, st.st_size);
+    }
     count->files++;
   }
   return 0;
@@ -379,23 +396,31 @@ count_next(path_count_t *count, file_task_t *task, const char *alias_probe) {
     errno = ELOOP;
     return -1;
   }
-  char child[PATH_MAX];
+  char child[PATH_MAX], target[PATH_MAX];
   if(path_join(child, sizeof(child), dir->path, name)) return -1;
-  return count_entry(count, task, child);
+  if(dir->dst && path_join(target, sizeof(target), dir->dst, name)) return -1;
+  return count_entry(count, task, child, dir->dst ? target : NULL);
 }
 
-int
-count_task_path_bytes(file_task_t *task, const char *path, const char *alias_probe,
-                      unsigned long long *total, size_t *file_count,
-                      size_t *dir_count) {
+static int
+count_path(file_task_t *task, const char *path, const char *alias_probe,
+           unsigned long long *total, size_t *file_count, size_t *dir_count,
+           const char *dst, unsigned long long *required) {
   path_count_t count = {.bytes = *total};
-  int result = count_entry(&count, task, path);
+  int result = count_entry(&count, task, path, dst);
   while(!result && count.top) result = count_next(&count, task, alias_probe);
   count_clear(&count);
+  if(required) *required += count.bytes - *total - count.reused;
   *total = count.bytes;
   *file_count += count.files;
   *dir_count += count.dirs;
   return result;
+}
+
+int
+count_task_path_bytes(file_task_t *task, const char *path, const char *alias_probe,
+                      unsigned long long *total, size_t *file_count, size_t *dir_count) {
+  return count_path(task, path, alias_probe, total, file_count, dir_count, NULL, NULL);
 }
 
 static void
@@ -439,7 +464,7 @@ api_folder_size(struct MHD_Connection *conn) {
     free(path);
     return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
   }
-  int result = count_entry(count, NULL, path);
+  int result = count_entry(count, NULL, path, NULL);
   free(path);
   if(result || !count->top) {
     folder_size_close(count);
@@ -460,9 +485,10 @@ api_folder_size(struct MHD_Connection *conn) {
 
 static int
 count_transfer_source(file_task_t *task, const char *src, const char *dst,
-                       unsigned long long *total, size_t *files, size_t *dirs) {
+                       unsigned long long *total, unsigned long long *required) {
+  const char *local = resume_enabled() && !remote_path(dst) ? dst : NULL;
   if(!net_path(src) && !net_path(dst))
-    return count_task_path_bytes(task, src, NULL, total, files, dirs);
+    return count_path(task, src, NULL, total, &task->file_count, &task->dir_count, local, required);
   struct stat source, target;
   char temp[PATH_MAX], marker_target[PATH_MAX], name[96];
   if(lstat(src, &source)) return -1;
@@ -492,12 +518,44 @@ count_transfer_source(file_task_t *task, const char *src, const char *dst,
     }
     /* A target marker visible during the existing source walk proves overlap,
        even when different protocols/roots hide the underlying file identity. */
-    if(!result) result = count_task_path_bytes(task, src, name, total, files, dirs);
+    if(!result) result = count_path(task, src, name, total, &task->file_count, &task->dir_count, local, required);
   }
   int error = errno;
   if(unlink(temp) && !result) return -1;
   errno = error;
   return result;
+}
+
+typedef struct {
+  file_task_t *task;
+  const char *part, *dst;
+  unsigned long long size, written;
+  int out, started, notify, write_error;
+} copy_stream_t;
+
+/* Wait for actual file data before discarding a previously saved prefix. */
+static int copy_stream_write(void *context, const void *data, size_t length) {
+  copy_stream_t *s = context;
+  if(!s->started) {
+    if(task_cancel_requested(s->task)) return -1;
+    s->started = 1;
+    if(s->out < 0) {
+      s->out = transfer_restart_partial(s->part, s->size);
+      if(s->out < 0 || transfer_prepare_output(s->out, s->size) < 0) return -1;
+    } else if(lseek(s->out, 0, SEEK_SET) < 0) return -1;
+    pthread_mutex_lock(&g_tasks_lock);
+    if(s->notify) s->task->range_fallback = 1;
+    if(s->written) {
+      s->task->done -= s->written;
+      s->task->speed_sample_time = (struct timespec){0};
+      s->task->eta_sample_count = s->task->eta_sample_next = 0;
+      s->task->speed = s->task->eta = 0;
+    }
+    pthread_mutex_unlock(&g_tasks_lock);
+    s->written = 0;
+  }
+  s->write_error = transfer_write_all(s->task, s->out, s->dst, data, length, &s->written);
+  return s->write_error;
 }
 
 static int
@@ -513,6 +571,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   int error;
   ssize_t n;
   unsigned long long written = 0;
+  int saved = 0;
 
   task_update(task, TASK_RUNNING, dst, 0, NULL);
 
@@ -523,32 +582,82 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   if((in = open(src, O_RDONLY)) < 0) {
     goto done;
   }
-  if((out = open_temp_file(dst, temp, sizeof(temp))) < 0) {
-    goto done;
-  }
   if(fstat(in, &st)) goto done;
-  int preallocated = transfer_prepare_output(out, (uint64_t)st.st_size);
+  int resumable = copy_partial(temp, src, dst, &st);
+  int preallocated = 0;
+  int resumed_move = 0;
+  int fallback = 0;
+  if(resumable) {
+    /* A part appearing after preparation must not be reused without consent. */
+    uint64_t prefix = task->resume_action ? transfer_partial_size(temp, st.st_size) : 0;
+    resumed_move = prefix && task->op == TASK_MOVE;
+    if(prefix && task->resume_action == RESUME_RESTART) {
+      if(net_fd(in)) goto stream;
+      char first;
+      n = transfer_read_at(NULL, in, &first, 1, 0);
+      if(!n) errno = EIO;
+      if(n != 1 || task_cancel_requested(task)) goto done;
+      out = transfer_restart_partial(temp, st.st_size);
+    } else {
+      out = transfer_open_partial(temp, st.st_size, prefix, NULL, in, task);
+      if(out < 0 && prefix && errno == ESPIPE && net_fd(in)) {
+        fallback = 1;
+        goto stream;
+      }
+      if(out >= 0) written = prefix;
+    }
+    if(out < 0 && (errno == EINVAL || errno == EEXIST))
+      task_set_error_code(task, "partial_mismatch", temp);
+  } else {
+    out = open_temp_file(dst, temp, sizeof(temp));
+  }
+  if(out < 0) goto done;
+  preallocated = written ? 0 : transfer_prepare_output(out, (uint64_t)st.st_size);
   if(preallocated < 0) goto done;
-  reader = transfer_reader_start(in, 0, (uint64_t)st.st_size, task);
+  uint64_t remaining = (uint64_t)st.st_size - written;
+  reader = transfer_reader_start(in, written, remaining, task);
   if(!reader) {
-    if((uint64_t)st.st_size < buffer_size) buffer_size = st.st_size ? (size_t)st.st_size : 1;
+    if(remaining < buffer_size) buffer_size = remaining ? (size_t)remaining : 1;
     if(!(buf = malloc(buffer_size))) { errno = ENOMEM; goto done; }
   }
   for(;;) {
     const char *data = buf;
     if(reader) n = transfer_reader_peek(reader, &data);
+    else if(resumable) n = transfer_read_at(NULL, in, buf, buffer_size, written);
     else { do { n = read(in, buf, buffer_size); } while(n < 0 && errno == EINTR); }
     if(n <= 0) break;
-    if(transfer_write_all(task, out, dst, data, (size_t)n,
-                          preallocated ? &written : NULL)) goto done;
+    if(transfer_write_all(task, out, dst, data, (size_t)n, &written)) goto done;
     if(reader) transfer_reader_advance(reader, (size_t)n);
   }
-  if(n < 0) {
+  if(n >= 0 || errno != ESPIPE || !net_fd(in) || remote_path(dst)) goto verify;
+  fallback = task->resume_action == RESUME_CONTINUE;
+stream:
+  transfer_reader_close(reader);
+  reader = NULL;
+  copy_stream_t stream = {.task=task, .part=temp, .dst=dst, .size=st.st_size,
+                          .out=out, .written=written, .notify=fallback};
+  n = net_stream_file(in, copy_stream_write, &stream);
+  out = stream.out;
+  written = stream.written;
+  if(stream.write_error) goto done;
+  if(n < 0 && !stream.started && fallback)
+    task_set_error_code(task, "remote_restart_failed", dst);
+verify:
+  if(n < 0 || ((preallocated || resumable) && written != (uint64_t)st.st_size)) {
+    int read_error = n < 0 ? errno : EIO;
+    if(out >= 0 && resumable && !task_cancel_requested(task))
+      saved = transfer_checkpoint(out, written, st.st_size);
+    errno = read_error;
     goto done;
   }
-  if(preallocated && written != (uint64_t)st.st_size) {
-    errno = EIO;
-    goto done;
+  if(resumed_move) {
+    struct stat now;
+    if(lstat(src, &now)) goto done;
+    if(st.st_size != now.st_size || st.st_mtime != now.st_mtime ||
+       st.st_mtim.tv_nsec != now.st_mtim.tv_nsec || st.st_ino != now.st_ino) {
+      errno = EIO;
+      goto done;
+    }
   }
   if(fchmod_0777(out)) {
     goto done;
@@ -557,7 +666,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     errno = ECANCELED;
     goto done;
   }
-  if(preallocated && fsync(out)) goto done;
+  if((preallocated || resumable) && fsync(out)) goto done;
   ret = 0;
 
 done:
@@ -565,7 +674,8 @@ done:
   transfer_reader_close(reader);
   free(buf);
   if(in >= 0) close(in);
-  if(out >= 0 && close(out) && !ret) {
+  if(out >= 0 && close(out)) {
+    saved = 0;
     error = errno;
     ret = -1;
   }
@@ -578,7 +688,9 @@ done:
     ret = -1;
   }
   if(ret) {
-    if(temp[0]) unlink(temp);
+    if(saved && !task_cancel_requested(task)) {
+      if(!task->error_code[0]) task_set_error_code(task, "copy_interrupted", dst);
+    } else if(out >= 0) unlink(temp);
     errno = error;
   }
   return ret;
@@ -758,14 +870,7 @@ move_path(file_task_t *task, const char *src, const char *dst) {
   }
   task_update(task, TASK_RUNNING, dst, 0, NULL);
 
-  if(needs_copy) {
-    ret = copy_path(task, src, dst);
-    if(!ret) {
-      ret = finish_copied_move(task, src);
-    }
-    return ret;
-  }
-
+  if(needs_copy) goto copy;
   ret = rename(src, dst);
   if(ret && errno == ENOENT && !remote_path(src) && !remote_path(dst)) {
     /* PS5 USB lookup can briefly fail for an existing Unicode directory.
@@ -777,13 +882,10 @@ move_path(file_task_t *task, const char *src, const char *dst) {
       ret = rename(src, dst);
     } else errno = ENOENT;
   }
-  if(ret && errno == EXDEV) {
-    ret = copy_path(task, src, dst);
-    if(!ret) {
-      ret = finish_copied_move(task, src);
-    }
-  }
-  return ret;
+  if(!ret || errno != EXDEV) return ret;
+copy:
+  if(copy_path(task, src, dst)) return -1;
+  return finish_copied_move(task, src);
 }
 
 static int
@@ -1075,6 +1177,23 @@ extract_task_worker(file_task_t *task) {
   return NULL;
 }
 
+/* One prompt per paste, before copying or moving even the first item. */
+static int confirm_resume(file_task_t *task) {
+  struct timespec deadline = {.tv_sec = time(NULL) + 5 * 60};
+  pthread_mutex_lock(&g_tasks_lock);
+  task->resume_pending = 1;
+  while(!task->resume_action && !task->cancel_requested) {
+    if(pthread_cond_timedwait(&resume_decision, &g_tasks_lock, &deadline)) {
+      task->cancel_requested = 1;
+      break;
+    }
+  }
+  task->resume_pending = 0;
+  int canceled = task->cancel_requested;
+  pthread_mutex_unlock(&g_tasks_lock);
+  return !canceled;
+}
+
 static void *
 task_worker(void *arg) {
   usbntfs_clear_error();
@@ -1123,18 +1242,14 @@ task_worker(void *arg) {
   if(task->op == TASK_COPY || task->op == TASK_MOVE) {
     size_t i;
     for(i = 0; i < task->src_count; i++) {
-      unsigned long long before = total;
-      int needs_space = task->op == TASK_COPY;
       char target[PATH_MAX];
 
-      if(task->op == TASK_COPY || task->op == TASK_MOVE) {
-        if(task_target_path(task, task->srcs[i], target, sizeof(target))) {
-          task_update(task, TASK_FAILED, task->srcs[i], 0, strerror(errno));
-          return NULL;
-        }
+      if(task_target_path(task, task->srcs[i], target, sizeof(target))) {
+        task_update(task, TASK_FAILED, task->srcs[i], 0, strerror(errno));
+        return NULL;
       }
       if(task->op == TASK_MOVE) {
-        needs_space = move_requires_copy(task->srcs[i], target);
+        int needs_space = move_requires_copy(task->srcs[i], target);
         if(needs_space < 0) {
           task_update(task, TASK_FAILED, task->srcs[i], 0, strerror(errno));
           return NULL;
@@ -1143,8 +1258,7 @@ task_worker(void *arg) {
           continue;
         }
       }
-      if(count_transfer_source(task, task->srcs[i], target, &total,
-                                &task->file_count, &task->dir_count)) {
+      if(count_transfer_source(task, task->srcs[i], target, &total, &required)) {
         if(errno == ECANCELED || task_cancel_requested(task)) {
           task_update(task, TASK_CANCELED, task->srcs[i], 0, "canceled");
         } else {
@@ -1155,23 +1269,21 @@ task_worker(void *arg) {
         }
         return NULL;
       }
-      if(needs_space) {
-        required += total - before;
-      }
     }
     task_set_total(task, total);
 
-    if(task->op == TASK_COPY || task->op == TASK_MOVE) {
-      char error[128] = {0};
-      char code[64] = {0};
-      char arg[PATH_MAX] = {0};
-
-      if(check_target_space(task->dst, required, error, sizeof(error),
-                            code, sizeof(code), arg, sizeof(arg))) {
-        task_set_error_code(task, code, arg);
-        task_update(task, TASK_FAILED, task->dst, 0, error[0] ? error : strerror(errno));
-        return NULL;
-      }
+    char error[128] = {0};
+    char code[64] = {0};
+    char arg[PATH_MAX] = {0};
+    if(check_target_space(task->dst, required, error, sizeof(error),
+                          code, sizeof(code), arg, sizeof(arg))) {
+      task_set_error_code(task, code, arg);
+      task_update(task, TASK_FAILED, task->dst, 0, error[0] ? error : strerror(errno));
+      return NULL;
+    }
+    if(required < total && !confirm_resume(task)) {
+      task_update(task, TASK_CANCELED, task->src, 0, "canceled");
+      return NULL;
     }
   }
 
@@ -1404,8 +1516,13 @@ api_tasks(struct MHD_Connection *conn) {
   int first = 1;
 
   free(ack_text);
-  strbuf_append(&b, "{\"ok\":true,\"tasks\":[");
   pthread_mutex_lock(&g_tasks_lock);
+  strbuf_append(&b, "{\"ok\":true");
+#if WFM_SETTINGS
+  strbuf_append(&b, ",");
+  settings_json(&b);
+#endif
+  strbuf_append(&b, ",\"tasks\":[");
   for(task = g_tasks; task; task = task->next) {
     if(task->op == TASK_DOWNLOAD && task->id == download_ack && !task_is_active(task))
       task->reported = 1;
@@ -1415,6 +1532,9 @@ api_tasks(struct MHD_Connection *conn) {
     first = 0;
     strbuf_printf(&b, "{\"id\":%lu,\"op\":\"%s\",\"state\":\"%s\",",
                   task->id, task_op_name(task->op), task_state_name(task->state));
+    if(task->resume_pending && !task->resume_action && !task->cancel_requested)
+      strbuf_append(&b, "\"resume_pending\":true,");
+    if(task->range_fallback) strbuf_append(&b, "\"range_fallback\":true,");
     strbuf_append(&b, "\"src\":");
     json_escape(&b, task->src);
     strbuf_append(&b, ",\"dst\":");
@@ -1456,7 +1576,7 @@ api_tasks(struct MHD_Connection *conn) {
 }
 
 static enum MHD_Result
-api_cancel(struct MHD_Connection *conn) {
+api_task_decision(struct MHD_Connection *conn, resume_action_t action) {
   char *idstr = query_value(conn, "id");
   unsigned long id = idstr ? strtoul(idstr, NULL, 10) : 0;
   file_task_t *task;
@@ -1464,16 +1584,24 @@ api_cancel(struct MHD_Connection *conn) {
 
   free(idstr);
   pthread_mutex_lock(&g_tasks_lock);
-  for(task = g_tasks; task; task = task->next) {
-    if(task->id == id && task->op != TASK_PKG_INSTALL && task_is_active(task)) {
+  task = find_task_locked(id);
+  if(task && task->op != TASK_PKG_INSTALL && task_is_active(task)) {
+    if(action == RESUME_CANCEL) {
       task->cancel_requested = 1;
-      if(task->op == TASK_DOWNLOAD && task->state == TASK_QUEUED) {
+      /* No stream will finish a queued download or an upload between files. */
+      if((task->op == TASK_DOWNLOAD && task->state == TASK_QUEUED) ||
+         (task->op == TASK_UPLOAD && !task->active_streams)) {
         task->state = TASK_CANCELED;
         snprintf(task->error, sizeof(task->error), "canceled");
       }
-      task->updated_at = time(NULL);
       found = 1;
-      break;
+    } else if(task->resume_pending && !task->resume_action && !task->cancel_requested) {
+      task->resume_action = action;
+      found = 1;
+    }
+    if(found) {
+      task->updated_at = time(NULL);
+      if(task->resume_pending) pthread_cond_signal(&resume_decision);
     }
   }
   pthread_mutex_unlock(&g_tasks_lock);
@@ -2260,6 +2388,9 @@ filemgr_api_request(struct MHD_Connection *conn, const char *url,
       api_folder_size(conn);
   }
   if(!strcmp(url, "/api/tasks")) return api_tasks(conn);
+#if WFM_SETTINGS
+  if(!strcmp(url, "/api/settings")) return api_settings(conn, method, body, body_size);
+#endif
   if(!strcmp(url, "/api/space")) return api_space(conn);
   if(!strcmp(url, "/api/smb/shares")) {
     return strcmp(method, MHD_HTTP_METHOD_POST) ?
@@ -2276,7 +2407,11 @@ filemgr_api_request(struct MHD_Connection *conn, const char *url,
       send_json_error(conn, MHD_HTTP_METHOD_NOT_ALLOWED, "invalid method") :
       api_smb_remove(conn, body, body_size);
   }
-  if(!strcmp(url, "/api/cancel")) return api_cancel(conn);
+  if(!strcmp(url, "/api/cancel")) return api_task_decision(conn, RESUME_CANCEL);
+  if(!strcmp(method, MHD_HTTP_METHOD_POST)) {
+    if(!strcmp(url, "/api/resume")) return api_task_decision(conn, RESUME_CONTINUE);
+    if(!strcmp(url, "/api/restart")) return api_task_decision(conn, RESUME_RESTART);
+  }
   if(!strcmp(url, "/api/exit")) return api_exit(conn);
   if(!strcmp(url, "/api/browser/layout")) return api_browser_layout(conn, method, body, body_size);
   if(!strcmp(url, "/api/copy")) return api_copy(conn, body, body_size);

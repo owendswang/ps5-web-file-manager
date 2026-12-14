@@ -48,17 +48,6 @@ typedef struct tar_stream {
   int error;
 } tar_stream_t;
 
-typedef struct download_file_stream {
-  file_task_t *task;
-  int fd;
-  transfer_reader_t *reader;
-  int reader_initialized;
-  unsigned long long size;
-  unsigned long long sent;
-  int done;
-  int error;
-} download_file_stream_t;
-
 static enum MHD_Result
 download_task_request_error(struct MHD_Connection *conn, file_task_t *task,
                             char **paths, size_t count, unsigned int status,
@@ -491,14 +480,6 @@ download_archive_name(char *out, size_t size, char **paths, size_t count) {
   snprintf(out + strlen(out), size - strlen(out), ".tar");
 }
 
-static void
-download_file_name(char *out, size_t size, const char *path) {
-  path_basename_copy(path, out, size);
-  if(!out[0]) {
-    snprintf(out, size, "download");
-  }
-}
-
 static size_t
 header_quoted_filename(char *out, size_t size, const char *name) {
   size_t len = 0;
@@ -538,7 +519,7 @@ header_percent_filename(char *out, size_t size, const char *name) {
   return len;
 }
 
-static void
+void
 add_download_filename_header(struct MHD_Response *resp, const char *name) {
   char quoted[PATH_MAX];
   char encoded[PATH_MAX * 3];
@@ -550,6 +531,34 @@ add_download_filename_header(struct MHD_Response *resp, const char *name) {
            "attachment; filename=\"%s\"; filename*=UTF-8''%s",
            quoted, encoded);
   MHD_add_response_header(resp, "Content-Disposition", header);
+}
+
+void
+download_version(char *out, size_t size, const struct stat *st) {
+  snprintf(out, size, "%llx-%llx-%llx-%llx-%lx", (unsigned long long)st->st_dev,
+           (unsigned long long)st->st_ino, (unsigned long long)st->st_size,
+           (unsigned long long)st->st_mtime, (unsigned long)st->st_mtim.tv_nsec);
+}
+
+static int
+register_download(file_task_t *task, const char *path, size_t count, task_state_t state) {
+  task->op = TASK_DOWNLOAD;
+  task->state = state;
+  task->src_count = count;
+  snprintf(task->src, sizeof(task->src), "%s%s", path, count > 1 ? " ..." : "");
+  snprintf(task->current, sizeof(task->current), "%s", task->src);
+  task->updated_at = task->created_at = time(NULL);
+  pthread_mutex_lock(&g_tasks_lock);
+  remove_finished_tasks_locked();
+  if(has_active_task_locked()) {
+    pthread_mutex_unlock(&g_tasks_lock);
+    return -1;
+  }
+  task->id = g_next_task_id++;
+  task->next = g_tasks;
+  g_tasks = task;
+  pthread_mutex_unlock(&g_tasks_lock);
+  return 0;
 }
 
 static enum MHD_Result
@@ -578,29 +587,19 @@ create_download_task_response(struct MHD_Connection *conn, char **paths,
                                          MHD_HTTP_BAD_REQUEST, "invalid path");
     }
   }
-  task->op = TASK_DOWNLOAD;
-  task->state = TASK_QUEUED;
-  task->srcs = paths;
-  task->src_count = count;
-  snprintf(task->src, sizeof(task->src), "%s%s", paths[0],
-           count > 1 ? " ..." : "");
-  snprintf(task->current, sizeof(task->current), "%s", task->src);
-  task->created_at = time(NULL);
-  task->updated_at = task->created_at;
-
-  pthread_mutex_lock(&g_tasks_lock);
-  remove_finished_tasks_locked();
-  if(has_active_task_locked()) {
-    pthread_mutex_unlock(&g_tasks_lock);
-    return download_task_request_error(conn, task, paths, count,
-                                       MHD_HTTP_CONFLICT, "another task is running");
+  char version[120] = "";
+  if(count == 1 && S_ISREG(st.st_mode)) {
+    if(strlen(paths[0]) >= sizeof(task->src))
+      return download_task_request_error(conn, task, paths, count, MHD_HTTP_BAD_REQUEST, "invalid path");
+    task->file_count = 1;
+    if(st.st_mtime) download_version(version, sizeof(version), &st);
   }
-  task->id = g_next_task_id++;
-  task->next = g_tasks;
-  g_tasks = task;
-  pthread_mutex_unlock(&g_tasks_lock);
-
-  strbuf_printf(&b, "{\"ok\":true,\"task_id\":%lu}", task->id);
+  task->srcs = paths;
+  if(register_download(task, paths[0], count, TASK_QUEUED)) {
+    free_task(task);
+    return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
+  }
+  strbuf_printf(&b, "{\"ok\":true,\"task_id\":%lu,\"version\":\"%s\"}", task->id, version);
   return send_buffer(conn, MHD_HTTP_OK, b.data, "application/json");
 }
 
@@ -619,77 +618,12 @@ api_download_prepare(struct MHD_Connection *conn, const char *body,
   return create_download_task_response(conn, paths, count);
 }
 
-static ssize_t
-download_file_read(void *cls, uint64_t pos, char *buf, size_t max) {
-  download_file_stream_t *s = cls;
-  ssize_t len;
-
-  if(task_cancel_requested(s->task)) {
-    s->error = ECANCELED;
-    return MHD_CONTENT_READER_END_WITH_ERROR;
-  }
-  if(pos >= s->size) { s->done = 1; return MHD_CONTENT_READER_END_OF_STREAM; }
-  if(max > s->size - pos) max = (size_t)(s->size - pos);
-  if(!s->reader_initialized) {
-    s->reader = transfer_http_reader_start(s->fd, pos, s->size - pos, s->size, s->task);
-    s->reader_initialized = 1;
-  }
-  len = transfer_read_at(s->reader, s->fd, buf, max, pos);
-  if(len < 0) {
-    s->error = errno ? errno : EIO;
-    return MHD_CONTENT_READER_END_WITH_ERROR;
-  }
-  if(!len) {
-    s->error = EIO;
-    return MHD_CONTENT_READER_END_WITH_ERROR;
-  }
-  {
-    unsigned long long end = (unsigned long long)pos + (unsigned long long)len;
-    unsigned long long add = end > s->sent ? end - s->sent : 0;
-    if(end > s->sent) {
-      s->sent = end;
-    }
-    if(s->sent >= s->size) {
-      s->done = 1;
-    }
-    task_update(s->task, TASK_RUNNING, s->task->src, add, NULL);
-  }
-  return len;
-}
-
-static void
-download_file_close(void *cls) {
-  download_file_stream_t *s = cls;
-  int canceled;
-
-  if(!s) {
-    return;
-  }
-  transfer_reader_close(s->reader);
-  if(s->fd >= 0) {
-    close(s->fd);
-  }
-  canceled = task_cancel_requested(s->task);
-  if(canceled) {
-    task_update(s->task, TASK_CANCELED, s->task->src, 0, "canceled");
-  } else if(s->error) {
-    errno = s->error;
-    task_update(s->task, TASK_FAILED, s->task->src, 0, strerror(errno));
-  } else if(s->done) {
-    task_update(s->task, TASK_DONE, s->task->src, 0, NULL);
-  } else {
-    task_update(s->task, TASK_FAILED, s->task->src, 0, "client disconnected");
-  }
-  free(s);
-}
-
 enum MHD_Result
 api_download(struct MHD_Connection *conn) {
   char *idstr = query_value(conn, "id");
   unsigned long id = idstr ? strtoul(idstr, NULL, 10) : 0;
   char **paths = NULL;
   size_t count = 0;
-  struct stat st;
   tar_stream_t *stream;
   struct MHD_Response *resp;
   enum MHD_Result ret;
@@ -697,15 +631,51 @@ api_download(struct MHD_Connection *conn) {
   char download_name[PATH_MAX];
 
   free(idstr);
+  char *path = fs_path_value(query_value(conn, "path"));
+  const char *version = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "v");
+  int retry = id && path && *path && strlen(path) < PATH_MAX && version && *version &&
+              MHD_lookup_connection_value(conn, MHD_HEADER_KIND, MHD_HTTP_HEADER_RANGE);
   pthread_mutex_lock(&g_tasks_lock);
   task = find_task_locked(id);
-  if(!task || task->op != TASK_DOWNLOAD || task->state != TASK_QUEUED) {
-    pthread_mutex_unlock(&g_tasks_lock);
-    return send_json_error(conn, MHD_HTTP_NOT_FOUND, "active task not found");
+  int matches = task && task->op == TASK_DOWNLOAD &&
+                (!path || (task->file_count && !strcmp(task->src, path)));
+  if(matches && task->cancel_requested) retry = 0;
+  if(matches && (task->state == TASK_QUEUED ||
+     (retry && !task_is_active(task) && !has_active_task_locked()))) {
+    /* Keep the initiating page's progress and multi-file queue on an immediate retry. */
+    task->error[0] = 0;
+    task->done = task->speed = task->eta = task->speed_sample_done = 0;
+    task->speed_sample_time = (struct timespec){0};
+    task->eta_sample_count = task->eta_sample_next = 0;
+    task->state = TASK_RUNNING;
+    task->updated_at = time(NULL);
+  } else {
+    task = NULL;
   }
-  task->state = TASK_RUNNING;
-  task->updated_at = time(NULL);
   pthread_mutex_unlock(&g_tasks_lock);
+
+  /* Browsers retry the original URL after the initiating task has been acknowledged. */
+  if(!task && retry) {
+    struct stat st;
+    if(lstat(path, &st) || !S_ISREG(st.st_mode)) {
+      free(path);
+      return send_json_error(conn, MHD_HTTP_NOT_FOUND, "file not found");
+    }
+    task = calloc(1, sizeof(*task));
+    if(!task) {
+      free(path);
+      return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    task->file_count = 1;
+    if(register_download(task, path, 1, TASK_RUNNING)) {
+      free(path);
+      free(task);
+      return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
+    }
+  }
+  free(path);
+  if(!task) return send_json_error(conn, MHD_HTTP_NOT_FOUND, "active task not found");
+  if(task->file_count) return download_file_response(conn, task, version);
 
   if(prepare_download_task(task)) {
     char current[PATH_MAX];
@@ -721,39 +691,6 @@ api_download(struct MHD_Connection *conn) {
 
   paths = task->srcs;
   count = task->src_count;
-  if(count == 1 && !stat(paths[0], &st) && S_ISREG(st.st_mode)) {
-    download_file_stream_t *file_stream = calloc(1, sizeof(*file_stream));
-    if(!file_stream) {
-      task_update(task, TASK_FAILED, task->src, 0, "out of memory");
-      return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
-    }
-    file_stream->task = task;
-    file_stream->fd = -1;
-    file_stream->size = (unsigned long long)st.st_size;
-    file_stream->done = file_stream->size == 0;
-    file_stream->fd = open(paths[0], O_RDONLY);
-    if(file_stream->fd < 0) {
-      free(file_stream);
-      task_update(task, TASK_FAILED, task->src, 0, strerror(errno));
-      return send_json_error(conn, MHD_HTTP_NOT_FOUND, "file not found");
-    }
-    resp = MHD_create_response_from_callback((uint64_t)st.st_size,
-                                             file_stream->size < TRANSFER_HTTP_BUFFER_SIZE ?
-                                               (file_stream->size ? (size_t)file_stream->size : 1) : TRANSFER_HTTP_BUFFER_SIZE,
-                                             download_file_read, file_stream,
-                                             download_file_close);
-    if(!resp) {
-      download_file_close(file_stream);
-      return MHD_NO;
-    }
-    MHD_add_response_header(resp, MHD_HTTP_HEADER_CONTENT_TYPE,
-                            "application/octet-stream");
-    download_file_name(download_name, sizeof(download_name), paths[0]);
-    add_download_filename_header(resp, download_name);
-    ret = websrv_queue_response(conn, MHD_HTTP_OK, resp);
-    MHD_destroy_response(resp);
-    return ret;
-  }
   if(!(stream = calloc(1, sizeof(*stream)))) {
     task_update(task, TASK_FAILED, task->src, 0, "out of memory");
     return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");

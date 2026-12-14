@@ -17,6 +17,7 @@
 #include "archive_helper.h"
 #include "filemgr.h"
 #include "notify.h"
+#include "settings.h"
 #include "websrv.h"
 
 #define PROCESS_NAME "web-file-mgr.elf"
@@ -132,6 +133,9 @@ main(int argc, char **argv) {
   if(archive_helper_autostart()) {
     perror("start wfm-7zip-helper");
   }
+#endif
+#if WFM_SETTINGS
+  settings_load();
 #endif
   filemgr_recover_extract_tasks();
 

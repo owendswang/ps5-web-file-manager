@@ -93,18 +93,6 @@ valid_utf8(const unsigned char *data, size_t size) {
   return 1;
 }
 
-static unsigned long long
-text_version(const unsigned char *data, size_t size) {
-  unsigned long long hash = 1469598103934665603ULL;
-  size_t i;
-
-  for(i = 0; i < size; i++) {
-    hash ^= data[i];
-    hash *= 1099511628211ULL;
-  }
-  return hash;
-}
-
 static text_newline_t
 detect_text_newline(const unsigned char *data, size_t size) {
   size_t crlf = 0;
@@ -281,7 +269,7 @@ api_text(struct MHD_Connection *conn) {
     return send_json_error(conn, MHD_HTTP_UNSUPPORTED_MEDIA_TYPE,
                            "file is not valid UTF-8");
   }
-  version = text_version((const unsigned char *)data, size);
+  version = hash_bytes(data, size);
   return send_text_file(conn, data, size, version);
 }
 
@@ -322,7 +310,7 @@ api_text_create(struct MHD_Connection *conn) {
   free(path); free(name);
   if(!ret) {
     return send_json_version(conn,
-                             text_version((const unsigned char *)"", 0));
+                             hash_bytes("", 0));
   }
   errno = error;
   return error == EEXIST ?
@@ -399,7 +387,7 @@ api_text_save(struct MHD_Connection *conn, const char *body,
     return send_json_error(conn, MHD_HTTP_NOT_FOUND, "file not found");
   }
   snprintf(version_text, sizeof(version_text), "%016llx",
-           text_version((const unsigned char *)current, current_size));
+           hash_bytes(current, current_size));
   if(strcmp(expected, version_text)) {
     free(current);
     free(path); free(expected);

@@ -111,6 +111,9 @@ websrv_on_request(void *cls, struct MHD_Connection *conn, const char *url,
     ctx->upload_stream = !strcmp(url, "/api/upload-file") &&
                          !strcmp(method, MHD_HTTP_METHOD_POST);
     *con_cls = ctx;
+    /* Reject stale retries before consuming a potentially very large body. */
+    if(ctx->upload_stream && filemgr_upload_begin(conn, &ctx->upload_ctx))
+      return filemgr_upload_finish(conn, ctx->upload_ctx);
     return MHD_YES;
   }
 
@@ -118,13 +121,7 @@ websrv_on_request(void *cls, struct MHD_Connection *conn, const char *url,
     size_t chunk_size = *upload_data_size;
 
     if(ctx->upload_stream) {
-      if(!ctx->upload_ctx && filemgr_upload_begin(conn, &ctx->upload_ctx)) {
-        ctx->too_large = 1;
-      }
-      if(ctx->upload_ctx && filemgr_upload_data(ctx->upload_ctx, upload_data,
-                                                chunk_size)) {
-        ctx->too_large = 1;
-      }
+      filemgr_upload_data(ctx->upload_ctx, upload_data, chunk_size);
       *upload_data_size = 0;
       return MHD_YES;
     }
@@ -145,18 +142,8 @@ websrv_on_request(void *cls, struct MHD_Connection *conn, const char *url,
     return MHD_YES;
   }
 
-  if(ctx->too_large) {
-    return ctx->upload_stream ?
-      filemgr_upload_finish(conn, ctx->upload_ctx) :
-      websrv_body_too_large(conn);
-  }
-
-  if(ctx->upload_stream) {
-    if(!ctx->upload_ctx && filemgr_upload_begin(conn, &ctx->upload_ctx)) {
-      return filemgr_upload_finish(conn, ctx->upload_ctx);
-    }
-    return filemgr_upload_finish(conn, ctx->upload_ctx);
-  }
+  if(ctx->too_large) return websrv_body_too_large(conn);
+  if(ctx->upload_stream) return filemgr_upload_finish(conn, ctx->upload_ctx);
 
   if(!strncmp(url, "/api/", 5)) {
     return filemgr_api_request(conn, url, method, ctx->body, ctx->size);

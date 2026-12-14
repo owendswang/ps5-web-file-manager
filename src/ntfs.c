@@ -130,7 +130,30 @@ static void close_volume(usb_volume_t *v) {
   v->volume=NULL;
 }
 
+#if WFM_SETTINGS
+static _Atomic int enabled = 1;
+int usbntfs_enabled(void) { return enabled; }
+
+int usbntfs_set_enabled(int value) {
+  pthread_mutex_lock(&lock);
+  if(!value) {
+    for(size_t i=0;i<volume_count;i++) {
+      if(volumes[i].refs) { pthread_mutex_unlock(&lock); errno=EBUSY; return -1; }
+    }
+    for(size_t i=0;i<volume_count;i++)close_volume(&volumes[i]);
+    volume_count=0;
+    memset(volumes,0,sizeof(volumes));
+    memset(devices,0,sizeof(devices));
+    scanned=0;
+  }
+  enabled=value;
+  pthread_mutex_unlock(&lock);
+  return 0;
+}
+#endif
+
 void usbntfs_reap_idle(void) {
+  if(!usbntfs_enabled())return;
   if(pthread_mutex_trylock(&lock))return;
   time_t now=time(NULL);
   for(size_t i=0;i<volume_count;i++) {
@@ -512,6 +535,7 @@ int usbntfs_present(const char *path) {
 }
 
 static usb_volume_t *get_volume(const char *path,const char **relative) {
+  if(!usbntfs_enabled()) { fail("ntfs_disabled",ENODEV); return NULL; }
   scan_locked(0);
   usb_volume_t *v=find_volume(path);
   if(!v || !v->present) { fail("ntfs_disconnected",ENODEV); return NULL; }
@@ -600,6 +624,7 @@ int usbntfs_statvfs(const char *path,struct statvfs *st) {
 }
 void usbntfs_spaces(strbuf_t *b,const char *current,int *first,int rescan) {
   pthread_mutex_lock(&lock);
+  if(!usbntfs_enabled()) { pthread_mutex_unlock(&lock); return; }
   scan_locked(rescan);
   for(size_t i=0;i<volume_count;i++) {
     usb_volume_t *v=&volumes[i];
@@ -790,6 +815,19 @@ int usbntfs_preallocate(int fd,uint64_t size) {
     }
   }
   pthread_mutex_unlock(&lock); return result;
+}
+int usbntfs_shrink(int fd,off_t size) {
+  pthread_mutex_lock(&lock);
+  usb_file_t *f=file_for(fd);
+  int result=-1;
+  if(f) {
+    if(!f->volume->present)fail("ntfs_disconnected",ENODEV);
+    else if((f->flags&O_ACCMODE)==O_RDONLY)errno=EBADF;
+    else if(size<0 || size>f->data->initialized_size)errno=EINVAL;
+    else if(!require_writable(f->volume))result=ntfs_attr_truncate(f->data,size);
+  }
+  pthread_mutex_unlock(&lock);
+  return result;
 }
 static ssize_t file_io(int fd,void *data,size_t size,off_t offset,int writing) {
   pthread_mutex_lock(&lock);
