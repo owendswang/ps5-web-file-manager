@@ -1,3 +1,18 @@
+diff --git a/include/libsmb2-private.h b/include/libsmb2-private.h
+--- a/include/libsmb2-private.h
++++ b/include/libsmb2-private.h
+@@ -479,7 +479,11 @@
+ };
+
+
++#ifdef WFM_SMB_CLIENT_ONLY
++#define smb2_is_server(ctx) 0
++#else
+ #define smb2_is_server(ctx) ((ctx)->owning_server != NULL)
++#endif
+
+ void smb2_set_nterror(struct smb2_context *smb2, int nterror,
+                     const char *error_string, ...);
 diff --git a/lib/libsmb2.c b/lib/libsmb2.c
 --- a/lib/libsmb2.c
 +++ b/lib/libsmb2.c

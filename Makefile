@@ -40,6 +40,7 @@ SMB2_HEAD   := $(shell if test -f vendor/libsmb2/.git; then git -C vendor/libsmb
 SMB2_INPUTS := $(SMB2_HEAD) $(wildcard vendor/libsmb2/CMakeLists.txt vendor/libsmb2/cmake/* vendor/libsmb2/lib/* vendor/libsmb2/include/*.h vendor/libsmb2/include/smb2/*)
 SMB2_CMAKE_FLAGS := -DBUILD_SHARED_LIBS=OFF -DENABLE_LIBKRB5=OFF -DENABLE_GSSAPI=OFF -DENABLE_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
 SMB2_CMAKE_FLAGS += -DENABLE_UTILS=OFF -DENABLE_LIBDCERPC=OFF
+SMB2_CFLAGS := -DWFM_SMB_CLIENT_ONLY
 SMB2_LINUX_LIB := .build-smb2/linux/build/lib/libsmb2.a
 SMB2_PS5_LIB := .build-smb2/ps5/build/lib/libsmb2.a
 CURL_HEAD := $(shell git -C vendor/curl rev-parse --git-path HEAD 2>/dev/null)
@@ -160,13 +161,14 @@ define prepare_vendor
 	git apply --directory=$(@D)/source $<
 endef
 
-.build-smb2/%/source.stamp: patches/libsmb2-rename-replace.patch Makefile .gitmodules $(SMB2_INPUTS)
+.build-smb2/%/source.stamp: patches/libsmb2-wfm.patch Makefile .gitmodules $(SMB2_INPUTS)
 	$(call prepare_vendor,libsmb2,include/smb2/libsmb2.h)
 	touch $@
 
 $(SMB2_LINUX_LIB): .build-smb2/linux/source.stamp
 	$(CMAKE) -S .build-smb2/linux/source -B .build-smb2/linux/build $(SMB2_CMAKE_FLAGS) \
-	  -DENABLE_LIBQUIC=OFF -DENABLE_RDMA=OFF -DCMAKE_C_COMPILER="$(HOST_CC)"
+	  -DENABLE_LIBQUIC=OFF -DENABLE_RDMA=OFF \
+	  -DCMAKE_C_COMPILER="$(HOST_CC)" '-DCMAKE_C_FLAGS=$(SMB2_CFLAGS)'
 	$(CMAKE) --build .build-smb2/linux/build --target smb2 --parallel 4
 
 $(SMB2_PS5_LIB): .build-smb2/ps5/source.stamp
@@ -175,7 +177,7 @@ $(SMB2_PS5_LIB): .build-smb2/ps5/source.stamp
 	  -DCMAKE_C_COMPILER="$(PS5_PAYLOAD_SDK)/bin/prospero-clang" \
 	  -DCMAKE_AR="$(PS5_PAYLOAD_SDK)/bin/prospero-ar" \
 	  -DCMAKE_RANLIB="$(PS5_PAYLOAD_SDK)/bin/prospero-ranlib" \
-	  '-DCMAKE_C_FLAGS=-flto=thin -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables' \
+	  '-DCMAKE_C_FLAGS=$(SMB2_CFLAGS) -flto=thin -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables' \
 	  '-DCMAKE_C_FLAGS_RELEASE=-Oz -DNDEBUG'
 	$(CMAKE) --build .build-smb2/ps5/build --target smb2 --parallel 4
 

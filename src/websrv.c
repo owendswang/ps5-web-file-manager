@@ -1,6 +1,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include <microhttpd.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -23,11 +25,54 @@
 #endif
 
 #define REQUEST_BODY_MAX (4 * 1024 * 1024)
-#define HTTP_CONNECTION_MEMORY_LIMIT (8 * 1024 * 1024)
-#define HTTP_CONNECTION_MEMORY_INCREMENT (2 * 1024 * 1024)
+#define HTTP_CONNECTION_MEMORY_LIMIT (512 * 1024)
+#define HTTP_CONNECTION_MEMORY_INCREMENT (HTTP_CONNECTION_MEMORY_LIMIT / 4)
+#define HTTP_IDLE_SECONDS 30u
 
 static volatile sig_atomic_t g_stop_requested;
 static int g_listen_fd = -1;
+
+/* MHD 1.0.x ignores per-request timeouts in thread-per-connection mode.
+ * Track only sockets waiting for a request. MHD notifies us before closing
+ * the fd, so the lock also prevents it being reused during shutdown. */
+static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static time_t idle_until[FD_SETSIZE];
+
+static time_t
+websrv_now(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return now.tv_sec;
+}
+
+static void
+websrv_set_idle(struct MHD_Connection *conn, int idle) {
+  const union MHD_ConnectionInfo *info = MHD_get_connection_info(conn, MHD_CONNECTION_INFO_CONNECTION_FD);
+  if(!info || (unsigned)info->connect_fd >= FD_SETSIZE) return;
+  pthread_mutex_lock(&idle_lock);
+  idle_until[info->connect_fd] = idle ? websrv_now() + HTTP_IDLE_SECONDS : 0;
+  pthread_mutex_unlock(&idle_lock);
+}
+
+static void
+websrv_connection_changed(void *cls, struct MHD_Connection *conn, void **context,
+                          enum MHD_ConnectionNotificationCode event) {
+  (void)cls;
+  (void)context;
+  websrv_set_idle(conn, event == MHD_CONNECTION_NOTIFY_STARTED);
+}
+
+static void
+websrv_reap_idle(time_t now) {
+  pthread_mutex_lock(&idle_lock);
+  for(int fd = 0; fd < FD_SETSIZE; fd++) {
+    if(idle_until[fd] && now >= idle_until[fd]) {
+      idle_until[fd] = 0;
+      shutdown(fd, SHUT_RDWR);
+    }
+  }
+  pthread_mutex_unlock(&idle_lock);
+}
 
 static void
 websrv_tune_connection_socket(int fd) {
@@ -102,6 +147,7 @@ websrv_on_request(void *cls, struct MHD_Connection *conn, const char *url,
   }
 
   if(!ctx) {
+    websrv_set_idle(conn, 0);
     if(!(ctx = calloc(1, sizeof(*ctx)))) {
       return MHD_NO;
     }
@@ -162,20 +208,20 @@ websrv_on_request(void *cls, struct MHD_Connection *conn, const char *url,
 
 static void
 websrv_on_completed(void *cls, struct MHD_Connection *connection,
-                    void **con_cls, enum MHD_RequestTerminationCode toe) {
-  (void)cls;
-  (void)connection;
-  (void)toe;
+                    void **con_cls, enum MHD_RequestTerminationCode reason) {
   request_context_t *ctx = *con_cls;
+  (void)cls;
 
   if(ctx) {
     if(ctx->upload_ctx) {
       filemgr_upload_free(ctx->upload_ctx);
+      MHD_set_connection_option(connection, MHD_CONNECTION_OPTION_TIMEOUT, 0u);
     }
     free(ctx->body);
     free(ctx);
   }
   *con_cls = NULL;
+  if(reason == MHD_REQUEST_TERMINATED_COMPLETED_OK) websrv_set_idle(connection, 1);
 }
 
 int
@@ -230,6 +276,7 @@ websrv_listen(unsigned short port) {
                                 MHD_USE_NO_LISTEN_SOCKET |
                                 MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_TURBO,
                                 0, NULL, NULL, &websrv_on_request, NULL,
+                                MHD_OPTION_NOTIFY_CONNECTION, &websrv_connection_changed, NULL,
                                 MHD_OPTION_CONNECTION_MEMORY_LIMIT,
                                 (size_t)HTTP_CONNECTION_MEMORY_LIMIT,
                                 MHD_OPTION_CONNECTION_MEMORY_INCREMENT,
@@ -242,13 +289,14 @@ websrv_listen(unsigned short port) {
   }
 
   struct pollfd listener = {.fd = srvfd, .events = POLLIN};
-  time_t last_cleanup = time(NULL);
+  time_t last_cleanup = websrv_now();
   while(!g_stop_requested) {
     int ready = poll(&listener, 1, 5000);
     if(ready < 0 && errno != EINTR) break;
     if(g_stop_requested) break;
-    time_t now = time(NULL);
+    time_t now = websrv_now();
     if(now - last_cleanup >= 5) {
+      websrv_reap_idle(now);
       usbntfs_reap_idle();
       last_cleanup = now;
     }
