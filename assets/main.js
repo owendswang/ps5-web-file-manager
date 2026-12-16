@@ -833,7 +833,7 @@ function fitSpaceOptions() {
   select.title = selected ? selected.title : "";
 }
 
-async function refreshSpaces(rescan) {
+async function refreshSpaces(rescan, initial) {
   const path = cwd;
   try {
     const data = await api("/api/space", rescan ? { path, rescan: "1" } : { path });
@@ -888,7 +888,14 @@ async function refreshSpaces(rescan) {
       }
       select.appendChild(option);
     }
-    if (currentIndex < 0 && cwd.charAt(0) === "/") currentIndex = internalIndex;
+    if (currentIndex < 0 && cwd.charAt(0) === "/") {
+      currentIndex = internalIndex;
+      // PS5 keeps empty mount points after removal. Resolve them before seeding Back history.
+      if (initial && internalIndex >= 0 &&
+          (/^\/mnt\/(?:usb[0-7]|ext[01])(?:\/|$)/.test(path) || isNtfsPath(path))) {
+        cwd = select.options[internalIndex].value;
+      }
+    }
     select.selectedIndex = currentIndex;
     select.addEventListener("change", async () => {
       if (!select.value || spaceNavigationLocked()) {
@@ -3854,20 +3861,18 @@ async function init() {
   applyStaticText();
   readSavedSort();
   updateSortHeaders();
-  const savedPath = historyPath() || readSavedPath();
-  cwd = savedPath;
-  renderAddressPath();
-  taskRefreshPath = savedPath;
+  cwd = historyPath() || readSavedPath();
+  await refreshSpaces(false, true);
+  taskRefreshPath = cwd;
   seedHistoryPath(cwd);
-  await refreshSpaces();
   if (initLoadingEl) initLoadingEl.hidden = true;
   await pollTasks();
   if (busy) {
     setStatus(t("activeTask"));
     return;
   }
-  if (!await load(savedPath || "/", undefined, false, false) &&
-      savedPath !== "/" && await load("/", undefined, false, false)) {
+  if (!await load(cwd, undefined, false, false) &&
+      cwd !== "/" && await load("/", undefined, false, false)) {
     seedHistoryPath(cwd);
   }
 }

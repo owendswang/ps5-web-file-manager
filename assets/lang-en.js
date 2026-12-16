@@ -237,7 +237,7 @@ window.WFM_LANG = {
   deleteConfirmRecursive: "Delete {name}?\n\nFolders will be deleted recursively.",
   activeTask: "A task is running",
   pasteTitle: "{label} {name} to {path}",
-  pasteToCurrent: "to current folder",
+  pasteToCurrent: "here",
   backendError: "Operation failed",
   storageInternal: "Internal",
   storageUsb: "USB",

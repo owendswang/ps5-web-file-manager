@@ -167,9 +167,8 @@ void usbntfs_reap_idle(void) {
    to the selected partition, including read/modify/write of partial sectors. */
 #if WFM_DEBUG
 static void log_device_error(usb_volume_t *v,const char *op,uint64_t offset,size_t length) {
-  if(v->io_error_logged)return;
   int error=errno;
-  v->io_error_logged=1;
+  if(__atomic_exchange_n(&v->io_error_logged,1,__ATOMIC_RELAXED))return;
   fprintf(stderr,"NTFS %s %s %s offset=%llu size=%zu errno=%d (%s)\n",
           v->root,v->device,op,(unsigned long long)offset,length,error,strerror(error));
   errno=error;
@@ -224,6 +223,69 @@ static ssize_t device_io(usb_volume_t *v, void *buffer, size_t count, uint64_t a
   free(bounce);
   return (ssize_t)done;
 }
+
+/* The NTFS lock serializes library calls. Only the two halves of one contiguous
+   data write may overlap. Both must finish before NTFS or the caller continues. */
+#define NTFS_HALF_WRITE (TRANSFER_READ_BUFFER_SIZE / 2)
+static struct {
+  pthread_mutex_t mutex;
+  pthread_cond_t changed;
+  pthread_t thread;
+  usb_file_t *owner;
+  void *buffer;
+  uint64_t at;
+  int started, pending, error;
+} writer={.mutex=PTHREAD_MUTEX_INITIALIZER,.changed=PTHREAD_COND_INITIALIZER};
+
+static int write_half(usb_volume_t *v,size_t offset) {
+  ssize_t n=device_io(v,(char *)writer.buffer+offset,NTFS_HALF_WRITE,writer.at+offset,1);
+  return n==NTFS_HALF_WRITE?0:(n<0 && errno?errno:EIO);
+}
+
+static void *write_second_half(void *volume) {
+  pthread_mutex_lock(&writer.mutex);
+  for(;;) {
+    while(!writer.pending)pthread_cond_wait(&writer.changed,&writer.mutex);
+    if(writer.pending<0)break;
+    pthread_mutex_unlock(&writer.mutex);
+    int error=write_half(volume,NTFS_HALF_WRITE);
+    pthread_mutex_lock(&writer.mutex);
+    writer.error=error;
+    writer.pending=0;
+    pthread_cond_signal(&writer.changed);
+  }
+  pthread_mutex_unlock(&writer.mutex);
+  return NULL;
+}
+
+static void stop_writer(usb_file_t *f) {
+  if(writer.owner!=f)return;
+  if(writer.started) {
+    pthread_mutex_lock(&writer.mutex);
+    writer.pending=-1;
+    pthread_cond_signal(&writer.changed);
+    pthread_mutex_unlock(&writer.mutex);
+    pthread_join(writer.thread,NULL);
+    writer.started=writer.pending=0;
+  }
+  writer.owner=NULL;
+}
+
+static ssize_t write_both_halves(usb_volume_t *v,uint64_t at) {
+  pthread_mutex_lock(&writer.mutex);
+  writer.at=at;
+  writer.pending=1;
+  pthread_cond_signal(&writer.changed);
+  pthread_mutex_unlock(&writer.mutex);
+  int error=write_half(v,0);
+  pthread_mutex_lock(&writer.mutex);
+  while(writer.pending)pthread_cond_wait(&writer.changed,&writer.mutex);
+  if(!error)error=writer.error;
+  pthread_mutex_unlock(&writer.mutex);
+  if(error) { errno=error; return -1; }
+  return TRANSFER_READ_BUFFER_SIZE;
+}
+
 static int dev_open(struct ntfs_device *d,int flags) {
   usb_volume_t *v=d->d_private;
   v->fd=open(v->device,flags);
@@ -249,7 +311,12 @@ static s64 dev_pwrite(struct ntfs_device *d,const void *b,s64 n,s64 p) {
   if(NDevReadOnly(d)) { errno=EROFS; return -1; }
   if(n<0 || p<0) { errno=EINVAL; return -1; }
   NDevSetDirty(d);
-  return device_io(d->d_private,(void *)b,(size_t)n,(uint64_t)p,1);
+  usb_volume_t *v=d->d_private;
+  uint64_t at=(uint64_t)p;
+  if(writer.buffer && b==writer.buffer && writer.owner->volume==v && n==TRANSFER_READ_BUFFER_SIZE &&
+     at<=v->length && (uint64_t)n<=v->length-at && !((v->offset+at)%v->sector))
+    return write_both_halves(v,at);
+  return device_io(v,(void *)b,(size_t)n,at,1);
 }
 static s64 dev_seek(struct ntfs_device *d,s64 p,int whence) {
   usb_volume_t *v=d->d_private;
@@ -786,6 +853,7 @@ int usbntfs_close(int fd) {
   pthread_mutex_lock(&lock);
   usb_file_t *f=file_for(fd); int result=-1;
   if(f) {
+    stop_writer(f);
     ntfs_attr_close(f->data); result=ntfs_inode_close_final(f->inode);
     if(!result)result=dev_sync(f->volume->volume->dev);
     f->volume->used=time(NULL);
@@ -838,7 +906,17 @@ static ssize_t file_io(int fd,void *data,size_t size,off_t offset,int writing) {
     else {
       off_t at=offset<0?f->position:offset;
       if(writing && (f->flags&O_APPEND))at=f->data->data_size;
+      if(writing && size==TRANSFER_READ_BUFFER_SIZE && transfer_use_pipeline(f->data->data_size) &&
+         !((uintptr_t)data%TRANSFER_BUFFER_ALIGNMENT) &&
+         !(f->data->data_flags&(ATTR_COMPRESSION_MASK|ATTR_IS_ENCRYPTED|ATTR_IS_SPARSE))) {
+        if(!writer.owner) {
+          writer.owner=f;
+          writer.started=!pthread_create(&writer.thread,NULL,write_second_half,f->volume);
+        }
+        if(writer.owner==f && writer.started)writer.buffer=data;
+      }
       result=writing?ntfs_attr_pwrite(f->data,at,(s64)size,data):ntfs_attr_pread(f->data,at,(s64)size,data);
+      writer.buffer=NULL;
       if(result>0 && offset<0)f->position=at+result;
       if(result>0 && writing)ntfs_inode_update_times(f->inode,NTFS_UPDATE_MCTIME);
     }
@@ -973,6 +1051,7 @@ static void usbntfs_shutdown(void) {
   for(size_t i=0;i<NTFS_FILES;i++) {
     usb_file_t *f=&files[i];
     if(!f->inode)continue;
+    stop_writer(f);
     ntfs_attr_close(f->data); ntfs_inode_close_final(f->inode); f->volume->refs--;
     memset(f,0,sizeof(*f));
   }
