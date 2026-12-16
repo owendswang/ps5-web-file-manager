@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 struct file_task;
 
@@ -30,9 +31,18 @@ ssize_t transfer_read_at(transfer_reader_t *reader, int fd, void *data,
                          size_t size, uint64_t offset);
 void transfer_reader_close(transfer_reader_t *reader);
 
+/* One per open output. Keep the temporary path valid until the last write. */
+typedef struct {
+  const char *temp;
+#ifdef __SCE__
+  struct timespec last;
+  enum { USB_UNCHECKED, USB_EXFAT, USB_SKIP } usb;
+#endif
+} transfer_output_t;
+
 /* Prepare an empty temporary output. Returns 1 if preallocated, 0 for normal
  * writes, or -1 if the file could not be prepared safely. */
-int transfer_prepare_output(int fd, uint64_t size);
+int transfer_prepare_output(int fd, uint64_t size, transfer_output_t *output);
 /* A nonempty part path identifies one resumable local destination. */
 int transfer_partial_path(char *part, const char *target, const char *source,
                           unsigned long long size, unsigned long long modified);
@@ -41,9 +51,9 @@ int transfer_restart_partial(const char *part, uint64_t size);
 int transfer_open_partial(const char *part, uint64_t size, uint64_t offset,
                           const char *sample, int source, struct file_task *task);
 int transfer_checkpoint(int fd, uint64_t written, uint64_t size);
-/* Shared disk/SMB write loop for copies, HTTP uploads and text saves. */
+/* Text saves pass NULL for output and written. */
 int transfer_write_all(struct file_task *task, int fd, const char *target,
-                       const void *data, size_t size,
+                       transfer_output_t *output, const void *data, size_t size,
                        unsigned long long *written);
 void transfer_socket_option(int fd, int level, int option, int value,
                            const char *label, const char *name);

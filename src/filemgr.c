@@ -528,7 +528,8 @@ count_transfer_source(file_task_t *task, const char *src, const char *dst,
 
 typedef struct {
   file_task_t *task;
-  const char *part, *dst;
+  const char *dst;
+  transfer_output_t *output;
   unsigned long long size, written;
   int out, started, notify, write_error;
 } copy_stream_t;
@@ -540,8 +541,8 @@ static int copy_stream_write(void *context, const void *data, size_t length) {
     if(task_cancel_requested(s->task)) return -1;
     s->started = 1;
     if(s->out < 0) {
-      s->out = transfer_restart_partial(s->part, s->size);
-      if(s->out < 0 || transfer_prepare_output(s->out, s->size) < 0) return -1;
+      s->out = transfer_restart_partial(s->output->temp, s->size);
+      if(s->out < 0 || transfer_prepare_output(s->out, s->size, s->output) < 0) return -1;
     } else if(lseek(s->out, 0, SEEK_SET) < 0) return -1;
     pthread_mutex_lock(&g_tasks_lock);
     if(s->notify) s->task->range_fallback = 1;
@@ -554,7 +555,7 @@ static int copy_stream_write(void *context, const void *data, size_t length) {
     pthread_mutex_unlock(&g_tasks_lock);
     s->written = 0;
   }
-  s->write_error = transfer_write_all(s->task, s->out, s->dst, data, length, &s->written);
+  s->write_error = transfer_write_all(s->task, s->out, s->dst, s->output, data, length, &s->written);
   return s->write_error;
 }
 
@@ -565,6 +566,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   struct stat st;
   size_t buffer_size = TRANSFER_READ_BUFFER_SIZE;
   char temp[PATH_MAX] = {0};
+  transfer_output_t output = {.temp=temp};
   int in = -1;
   int out = -1;
   int ret = -1;
@@ -612,7 +614,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     out = open_temp_file(dst, temp, sizeof(temp));
   }
   if(out < 0) goto done;
-  preallocated = written ? 0 : transfer_prepare_output(out, (uint64_t)st.st_size);
+  preallocated = written ? 0 : transfer_prepare_output(out, (uint64_t)st.st_size, &output);
   if(preallocated < 0) goto done;
   uint64_t remaining = (uint64_t)st.st_size - written;
   reader = transfer_reader_start(in, written, remaining, task);
@@ -626,7 +628,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
     else if(resumable) n = transfer_read_at(NULL, in, buf, buffer_size, written);
     else { do { n = read(in, buf, buffer_size); } while(n < 0 && errno == EINTR); }
     if(n <= 0) break;
-    if(transfer_write_all(task, out, dst, data, (size_t)n, &written)) goto done;
+    if(transfer_write_all(task, out, dst, &output, data, (size_t)n, &written)) goto done;
     if(reader) transfer_reader_advance(reader, (size_t)n);
   }
   if(n >= 0 || errno != ESPIPE || !net_fd(in) || remote_path(dst)) goto verify;
@@ -634,7 +636,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
 stream:
   transfer_reader_close(reader);
   reader = NULL;
-  copy_stream_t stream = {.task=task, .part=temp, .dst=dst, .size=st.st_size,
+  copy_stream_t stream = {.task=task, .output=&output, .dst=dst, .size=st.st_size,
                           .out=out, .written=written, .notify=fallback};
   n = net_stream_file(in, copy_stream_write, &stream);
   out = stream.out;

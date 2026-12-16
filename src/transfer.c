@@ -302,10 +302,44 @@ is_internal_bfs(const struct statfs *fs) {
   return !strcmp(fs->f_fstypename, "bfs") && !strcmp(fs->f_mntonname, "/user") &&
     !strcmp(fs->f_mntfromname, "ssd0.user");
 }
+
+static int
+usb_write_policy(const struct statfs *fs) {
+  return !strcmp(fs->f_fstypename, "exfatfs") && is_ps5_usb_mount(fs->f_mntonname)
+    ? USB_EXFAT : USB_SKIP;
+}
+
+/* Booskazed's PR #52 workaround for progressive exFAT write slowdowns.
+ * Open a second handle at most once a second, without disturbing the writer. */
+static void
+reopen_usb_temp(int fd, transfer_output_t *state) {
+  if(state->usb == USB_SKIP) return;
+  if(!state->last.tv_sec && !state->last.tv_nsec) {
+    if(strncmp(state->temp, "/mnt/usb", 8) || wfm_fd_remote(fd) ||
+       clock_gettime(CLOCK_MONOTONIC, &state->last))
+      state->usb = USB_SKIP;
+    return;
+  }
+  struct timespec now;
+  if(clock_gettime(CLOCK_MONOTONIC, &now) ||
+     timespec_delta_ns(&now, &state->last) < 1000000000LL) return;
+  state->last = now;
+  int saved_errno = errno;
+  /* Resumed and small files can bypass preallocation. Probe them only once. */
+  if(state->usb == USB_UNCHECKED) {
+    struct statfs fs;
+    state->usb = fstatfs(fd, &fs) ? USB_SKIP : usb_write_policy(&fs);
+  }
+  if(state->usb == USB_EXFAT) {
+    int probe = open(state->temp, O_RDONLY | O_NOFOLLOW);
+    if(probe >= 0) close(probe);
+  }
+  errno = saved_errno;
+}
 #endif
 
 int
-transfer_prepare_output(int fd, uint64_t size) {
+transfer_prepare_output(int fd, uint64_t size, transfer_output_t *output) {
   wfm_set_transfer_size(fd, size);
   if(!transfer_use_pipeline(size) || size > INT64_MAX) return 0;
   if(usbntfs_fd(fd)) return usbntfs_preallocate(fd, size);
@@ -318,7 +352,8 @@ transfer_prepare_output(int fd, uint64_t size) {
     return 0;
   }
   int bfs = is_internal_bfs(&fs);
-  if(!bfs && (strcmp(fs.f_fstypename, "exfatfs") || !is_ps5_usb_mount(fs.f_mntonname))) return 0;
+  output->usb = usb_write_policy(&fs);
+  if(!bfs && output->usb != USB_EXFAT) return 0;
 
   off_t length = (off_t)size;
   int status;
@@ -348,7 +383,7 @@ transfer_prepare_output(int fd, uint64_t size) {
 }
 
 int transfer_write_all(file_task_t *task, int fd, const char *target,
-                       const void *data, size_t size,
+                       transfer_output_t *output, const void *data, size_t size,
                        unsigned long long *written) {
   const char *bytes = data;
   size_t offset = 0;
@@ -359,6 +394,9 @@ int transfer_write_all(file_task_t *task, int fd, const char *target,
     if(n <= 0) { if(!n) errno = EIO; return -1; }
     offset += (size_t)n;
     if(written) *written += (unsigned long long)n;
+#ifdef __SCE__
+    if(output) reopen_usb_temp(fd, output);
+#endif
     if(task) task_update(task, TASK_RUNNING, target, (unsigned long long)n, NULL);
   }
   return 0;

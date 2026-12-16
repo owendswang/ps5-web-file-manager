@@ -17,9 +17,6 @@
 #include "pkg_installer.h"
 #include "pkg_info.h"
 #include "transfer.h"
-#if WFM_DEBUG
-#include "ntfs.h"
-#endif
 
 typedef struct file_stream {
   int fd;
@@ -31,9 +28,29 @@ typedef struct file_stream {
   int reader_initialized;
 #if WFM_DEBUG
   int trace_pkg;
-  uint64_t bytes_produced;
+  struct timespec started, sampled;
+  uint64_t sample_sent;
 #endif
 } file_stream_t;
+
+#if WFM_DEBUG
+/* Each HTTP range has its own progress. The installer may reread or skip ranges. */
+static void
+log_pkg_progress(file_stream_t *stream, int closing) {
+  struct timespec now;
+  if(clock_gettime(CLOCK_MONOTONIC, &now)) return;
+  long long ns = timespec_delta_ns(&now, closing ? &stream->started : &stream->sampled);
+  if(!closing && ns < 3000000000LL) return;
+  uint64_t bytes = stream->sent - (closing ? 0 : stream->sample_sent);
+  fprintf(stderr, "PKG HTTP fd=%d %soffset=%llu range=%llu/%llu bytes (%.1f%%) %s=%.1f MB/s\n",
+          stream->fd, closing ? "closed " : "", (unsigned long long)stream->start,
+          (unsigned long long)stream->sent, (unsigned long long)stream->size,
+          stream->size ? 100.0 * stream->sent / stream->size : 0.0,
+          closing ? "avg" : "speed", ns > 0 ? bytes * 1000.0 / ns : 0.0);
+  stream->sampled = now;
+  stream->sample_sent = stream->sent;
+}
+#endif
 
 static ssize_t
 file_read(void *cls, uint64_t pos, char *buf, size_t max) {
@@ -47,44 +64,41 @@ file_read(void *cls, uint64_t pos, char *buf, size_t max) {
     stream->reader_initialized = 1;
   }
   ssize_t len = transfer_read_at(stream->reader, stream->fd, buf, max, stream->start + pos);
-  if(stream->task) {
-    if(len <= 0) stream->error = len < 0 && errno ? errno : EIO;
-    else if(pos + len > stream->sent) {
-      task_update(stream->task, TASK_RUNNING, stream->task->src, pos + len - stream->sent, NULL);
-      stream->sent = pos + len;
-    }
-  }
+  if(len <= 0) {
+    int error = len < 0 && errno ? errno : EIO;
+    if(stream->task) stream->error = error;
 #if WFM_DEBUG
-  if(stream->trace_pkg) {
-    if(len <= 0) {
-      int error = len < 0 ? errno : EIO;
-      fprintf(stderr, "NTFS PKG HTTP fd=%d read failed at %llu: errno=%d (%s)\n",
+    if(stream->trace_pkg) {
+      fprintf(stderr, "PKG HTTP fd=%d read failed at %llu: errno=%d (%s)\n",
               stream->fd, (unsigned long long)(stream->start + pos), error, strerror(error));
       errno = error;
-    } else if(pos + (uint64_t)len > stream->bytes_produced) {
-      const uint64_t interval = 4ULL * 1024 * 1024 * 1024;
-      uint64_t previous = stream->bytes_produced;
-      stream->bytes_produced = pos + (uint64_t)len;
-      if(previous / interval != stream->bytes_produced / interval)
-        fprintf(stderr, "NTFS PKG HTTP fd=%d produced %llu/%llu bytes from offset %llu\n",
-                stream->fd, (unsigned long long)stream->bytes_produced,
-                (unsigned long long)stream->size, (unsigned long long)stream->start);
     }
-  }
 #endif
-  return len <= 0 ? MHD_CONTENT_READER_END_WITH_ERROR : len;
+    return MHD_CONTENT_READER_END_WITH_ERROR;
+  }
+  int track = stream->task != NULL;
+#if WFM_DEBUG
+  track |= stream->trace_pkg;
+#endif
+  uint64_t end = pos + (uint64_t)len;
+  if(track && end > stream->sent) {
+    if(stream->task)
+      task_update(stream->task, TASK_RUNNING, stream->task->src, end - stream->sent, NULL);
+    stream->sent = end;
+#if WFM_DEBUG
+    if(stream->trace_pkg) log_pkg_progress(stream, 0);
+#endif
+  }
+  return len;
 }
 
 static void
 file_close(void *cls) {
   file_stream_t *stream = cls;
-  transfer_reader_close(stream->reader);
 #if WFM_DEBUG
-  if(stream->trace_pkg)
-    fprintf(stderr, "NTFS PKG HTTP fd=%d closed after %llu/%llu bytes from offset %llu\n",
-            stream->fd, (unsigned long long)stream->bytes_produced,
-            (unsigned long long)stream->size, (unsigned long long)stream->start);
+  if(stream->trace_pkg && stream->sent) log_pkg_progress(stream, 1);
 #endif
+  transfer_reader_close(stream->reader);
   close(stream->fd);
   file_task_t *task = stream->task;
   if(task) {
@@ -187,11 +201,13 @@ file_response_open(struct MHD_Connection *conn, const char *path, int fd,
     pthread_mutex_unlock(&g_tasks_lock);
   }
 #if WFM_DEBUG
-  stream->trace_pkg = known && usbntfs_fd(fd);
-  if(stream->trace_pkg)
-    fprintf(stderr, "NTFS PKG HTTP fd=%d opened start=%llu length=%llu file=%llu\n", fd,
+  if(known && !clock_gettime(CLOCK_MONOTONIC, &stream->started)) {
+    stream->trace_pkg = 1;
+    stream->sampled = stream->started;
+    fprintf(stderr, "PKG HTTP fd=%d opened start=%llu length=%llu file=%llu\n", fd,
             (unsigned long long)start, (unsigned long long)length,
             (unsigned long long)stream->file_size);
+  }
 #endif
   size_t buffer_size = task || transfer_use_pipeline(stream->file_size) ? TRANSFER_HTTP_BUFFER_SIZE : 512 * 1024;
   if(length < buffer_size) buffer_size = length ? (size_t)length : 1;

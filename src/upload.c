@@ -36,6 +36,7 @@ typedef struct upload_context {
   pthread_mutex_t writer_mutex;
   pthread_cond_t writer_cond;
   char temp[PATH_MAX];
+  transfer_output_t output;
   int resumable;
   char target[PATH_MAX];
   unsigned long long expected;
@@ -66,7 +67,7 @@ upload_write(upload_context_t *ctx, const char *data, size_t size) {
   const unsigned long long interval = 8ULL * 1024 * 1024 * 1024;
   unsigned long long before = ctx->written;
 #endif
-  int error = transfer_write_all(ctx->task, ctx->fd, ctx->target, data, size,
+  int error = transfer_write_all(ctx->task, ctx->fd, ctx->target, &ctx->output, data, size,
                                  &ctx->written) ? errno : 0;
 #if WFM_DEBUG
   if(!error && usbntfs_fd(ctx->fd) && before / interval != ctx->written / interval)
@@ -570,7 +571,8 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
   }
   ctx->stage = "preallocating temporary file";
   /* Never run empty-file preallocation on a verified prefix. */
-  if(!offset && size_text && transfer_prepare_output(ctx->fd, ctx->expected) < 0) {
+  ctx->output.temp = ctx->temp;
+  if(!offset && size_text && transfer_prepare_output(ctx->fd, ctx->expected, &ctx->output) < 0) {
     ctx->failed = 1;
     ctx->error = errno;
     goto fail;
