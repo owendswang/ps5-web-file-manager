@@ -137,6 +137,14 @@ timespec_delta_ns(const struct timespec *end, const struct timespec *start) {
          (long long)(end->tv_nsec - start->tv_nsec);
 }
 
+/* A retry can move the byte counter backwards. Discard the old samples. */
+void
+task_reset_speed_locked(file_task_t *task) {
+  task->speed = task->eta = 0;
+  task->speed_sample_time = (struct timespec){0};
+  task->eta_sample_count = task->eta_sample_next = 0;
+}
+
 static void
 task_update_eta_locked(file_task_t *task, const struct timespec *now_mono) {
   task_eta_sample_t *sample;

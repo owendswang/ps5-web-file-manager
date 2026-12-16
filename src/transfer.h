@@ -19,9 +19,9 @@ static inline int transfer_use_pipeline(uint64_t size) {
 }
 
 typedef struct transfer_reader transfer_reader_t;
-/* Borrows fd. Small files and allocation/thread failures use direct reads. */
+/* Use the full file size for the pipeline threshold, even for a short range. */
 transfer_reader_t *transfer_reader_start(int fd, uint64_t start, uint64_t size,
-                                         struct file_task *task);
+                                         uint64_t file_size, struct file_task *task);
 /* HTTP copies prefetch data into MHD's buffer; native files read there directly. */
 transfer_reader_t *transfer_http_reader_start(int fd, uint64_t start, uint64_t size,
                                               uint64_t file_size, struct file_task *task);
@@ -57,3 +57,10 @@ int transfer_write_all(struct file_task *task, int fd, const char *target,
                        unsigned long long *written);
 void transfer_socket_option(int fd, int level, int option, int value,
                            const char *label, const char *name);
+#if WFM_DEBUG
+#define TRANSFER_SOCKET_OPTION(fd, level, option, value, label) \
+  transfer_socket_option(fd, level, option, value, label, #option)
+#else
+#define TRANSFER_SOCKET_OPTION(fd, level, option, value, label) \
+  transfer_socket_option(fd, level, option, value, NULL, NULL)
+#endif

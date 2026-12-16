@@ -867,6 +867,9 @@ int usbntfs_fstat(int fd,struct stat *st) {
   if(f) { inode_stat(f->volume,f->inode,st); st->st_size=f->data->data_size; result=0; }
   pthread_mutex_unlock(&lock); return result;
 }
+static int plain_data(const usb_file_t *f) {
+  return !(f->data->data_flags&(ATTR_COMPRESSION_MASK|ATTR_IS_ENCRYPTED|ATTR_IS_SPARSE));
+}
 int usbntfs_preallocate(int fd,uint64_t size) {
   pthread_mutex_lock(&lock);
   usb_file_t *f=file_for(fd);
@@ -875,8 +878,7 @@ int usbntfs_preallocate(int fd,uint64_t size) {
     if(!f->volume->present)fail("ntfs_disconnected",ENODEV);
     else if((f->flags&O_ACCMODE)==O_RDONLY)errno=EBADF;
     else if(!require_writable(f->volume)) {
-      if(!size || !(f->flags&O_EXCL) || f->data->data_size ||
-         (f->data->data_flags&(ATTR_COMPRESSION_MASK|ATTR_IS_ENCRYPTED|ATTR_IS_SPARSE)))result=0;
+      if(!size || !(f->flags&O_EXCL) || f->data->data_size || !plain_data(f))result=0;
       else if(size>(uint64_t)INT64_MAX-(f->volume->volume->cluster_size-1))errno=EFBIG;
       /* Reserve clusters without initializing them. Callers verify bytes written. */
       else if(!ntfs_attr_truncate_solid(f->data,(s64)size))result=1;
@@ -907,8 +909,7 @@ static ssize_t file_io(int fd,void *data,size_t size,off_t offset,int writing) {
       off_t at=offset<0?f->position:offset;
       if(writing && (f->flags&O_APPEND))at=f->data->data_size;
       if(writing && size==TRANSFER_READ_BUFFER_SIZE && transfer_use_pipeline(f->data->data_size) &&
-         !((uintptr_t)data%TRANSFER_BUFFER_ALIGNMENT) &&
-         !(f->data->data_flags&(ATTR_COMPRESSION_MASK|ATTR_IS_ENCRYPTED|ATTR_IS_SPARSE))) {
+         !((uintptr_t)data%TRANSFER_BUFFER_ALIGNMENT) && plain_data(f)) {
         if(!writer.owner) {
           writer.owner=f;
           writer.started=!pthread_create(&writer.thread,NULL,write_second_half,f->volume);

@@ -211,8 +211,8 @@ static size_t discard_body(char *data,size_t size,size_t count,void *unused) {
 }
 static int tune_socket(void *unused,curl_socket_t fd,curlsocktype purpose) {
   (void)unused; (void)purpose;
-  transfer_socket_option(fd,SOL_SOCKET,SO_SNDBUF,TRANSFER_SOCKET_BUFFER_SIZE,"Remote","SO_SNDBUF");
-  transfer_socket_option(fd,SOL_SOCKET,SO_RCVBUF,TRANSFER_SOCKET_BUFFER_SIZE,"Remote","SO_RCVBUF");
+  TRANSFER_SOCKET_OPTION(fd,SOL_SOCKET,SO_SNDBUF,TRANSFER_SOCKET_BUFFER_SIZE,"Remote");
+  TRANSFER_SOCKET_OPTION(fd,SOL_SOCKET,SO_RCVBUF,TRANSFER_SOCKET_BUFFER_SIZE,"Remote");
   return CURL_SOCKOPT_OK;
 }
 static CURL *request_new(const char *path,const smb_address_t *auth,int directory) {

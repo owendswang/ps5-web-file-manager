@@ -266,8 +266,8 @@ static struct smb2_context *connect_address(const smb_address_t *a) {
     int result = smb2_connect_share(ctx, a->server, a->share, a->user);
     if(result >= 0) {
       int fd = smb2_get_fd(ctx);
-      transfer_socket_option(fd, SOL_SOCKET, SO_RCVBUF, TRANSFER_SOCKET_BUFFER_SIZE, "SMB connection", "SO_RCVBUF");
-      transfer_socket_option(fd, SOL_SOCKET, SO_SNDBUF, TRANSFER_SOCKET_BUFFER_SIZE, "SMB connection", "SO_SNDBUF");
+      TRANSFER_SOCKET_OPTION(fd, SOL_SOCKET, SO_RCVBUF, TRANSFER_SOCKET_BUFFER_SIZE, "SMB connection");
+      TRANSFER_SOCKET_OPTION(fd, SOL_SOCKET, SO_SNDBUF, TRANSFER_SOCKET_BUFFER_SIZE, "SMB connection");
       SMB_DEBUG("connected server=%s share=%s auth=%s dialect=0x%04x",
                 a->server, a->share, attempt ? "anonymous" : "NTLM", smb2_get_dialect(ctx));
       SMB_DEBUG("limits read=%u write=%u bytes", smb2_get_max_read_size(ctx), smb2_get_max_write_size(ctx));

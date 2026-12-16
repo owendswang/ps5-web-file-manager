@@ -97,6 +97,7 @@ void free_task(file_task_t *task);
 void remove_finished_tasks_locked(void);
 int task_cancel_requested(file_task_t *task);
 file_task_t *find_task_locked(unsigned long id);
+void task_reset_speed_locked(file_task_t *task);
 void task_update(file_task_t *task, task_state_t state, const char *current,
                  unsigned long long add_done, const char *error);
 void record_task_completion_locked(file_task_t *task, time_t completed_at);

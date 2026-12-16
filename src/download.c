@@ -644,9 +644,8 @@ api_download(struct MHD_Connection *conn) {
      (retry && !task_is_active(task) && !has_active_task_locked()))) {
     /* Keep the initiating page's progress and multi-file queue on an immediate retry. */
     task->error[0] = 0;
-    task->done = task->speed = task->eta = task->speed_sample_done = 0;
-    task->speed_sample_time = (struct timespec){0};
-    task->eta_sample_count = task->eta_sample_next = 0;
+    task->done = task->speed_sample_done = 0;
+    task_reset_speed_locked(task);
     task->state = TASK_RUNNING;
     task->updated_at = time(NULL);
   } else {

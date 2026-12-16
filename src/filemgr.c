@@ -548,9 +548,7 @@ static int copy_stream_write(void *context, const void *data, size_t length) {
     if(s->notify) s->task->range_fallback = 1;
     if(s->written) {
       s->task->done -= s->written;
-      s->task->speed_sample_time = (struct timespec){0};
-      s->task->eta_sample_count = s->task->eta_sample_next = 0;
-      s->task->speed = s->task->eta = 0;
+      task_reset_speed_locked(s->task);
     }
     pthread_mutex_unlock(&g_tasks_lock);
     s->written = 0;
@@ -617,7 +615,7 @@ copy_file(file_task_t *task, const char *src, const char *dst) {
   preallocated = written ? 0 : transfer_prepare_output(out, (uint64_t)st.st_size, &output);
   if(preallocated < 0) goto done;
   uint64_t remaining = (uint64_t)st.st_size - written;
-  reader = transfer_reader_start(in, written, remaining, task);
+  reader = transfer_reader_start(in, written, remaining, st.st_size, task);
   if(!reader) {
     if(remaining < buffer_size) buffer_size = remaining ? (size_t)remaining : 1;
     if(!(buf = malloc(buffer_size))) { errno = ENOMEM; goto done; }

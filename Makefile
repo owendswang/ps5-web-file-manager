@@ -61,6 +61,9 @@ NTFS_LIB := .build-ntfs/ps5/libntfs-3g/.libs/libntfs-3g.a
 NTFS_LINUX_LIB := .build-ntfs/linux/libntfs-3g/.libs/libntfs-3g.a
 LINUX_SRCS  := $(COMMON_SRCS)
 BASE_ASSETS := $(filter-out %.dds,$(wildcard assets/*))
+ifeq ($(WFM_SETTINGS),0)
+BASE_ASSETS := $(filter-out assets/icon-settings.png,$(BASE_ASSETS))
+endif
 ifneq ($(filter linux,$(MAKECMDGOALS)),)
 ASSETS      := $(BASE_ASSETS)
 else

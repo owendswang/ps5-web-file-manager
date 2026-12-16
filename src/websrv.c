@@ -31,12 +31,9 @@ static int g_listen_fd = -1;
 
 static void
 websrv_tune_connection_socket(int fd) {
-  const int sndbuf = TRANSFER_SOCKET_BUFFER_SIZE;
-  const int nodelay = 1;
-
   /* OrbisOS HTTP sockets need an explicit send buffer to fill a GbE link. */
-  transfer_socket_option(fd, SOL_SOCKET, SO_SNDBUF, sndbuf, "HTTP", "SO_SNDBUF");
-  transfer_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, nodelay, "HTTP", "TCP_NODELAY");
+  TRANSFER_SOCKET_OPTION(fd, SOL_SOCKET, SO_SNDBUF, TRANSFER_SOCKET_BUFFER_SIZE, "HTTP");
+  TRANSFER_SOCKET_OPTION(fd, IPPROTO_TCP, TCP_NODELAY, 1, "HTTP");
 }
 
 typedef struct request_context {
@@ -202,12 +199,8 @@ websrv_listen(unsigned short port) {
     close(srvfd);
     return -1;
   }
-  {
-    const int rcvbuf = TRANSFER_SOCKET_BUFFER_SIZE;
-
-    /* Set before listen so accepted PS5 sockets inherit the larger window. */
-    transfer_socket_option(srvfd, SOL_SOCKET, SO_RCVBUF, rcvbuf, "HTTP", "SO_RCVBUF");
-  }
+  /* Set before listen so accepted PS5 sockets inherit the larger window. */
+  TRANSFER_SOCKET_OPTION(srvfd, SOL_SOCKET, SO_RCVBUF, TRANSFER_SOCKET_BUFFER_SIZE, "HTTP");
 
   memset(&server_addr, 0, sizeof(server_addr));
   server_addr.sin_family = AF_INET;

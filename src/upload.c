@@ -41,25 +41,11 @@ typedef struct upload_context {
   char target[PATH_MAX];
   unsigned long long expected;
   unsigned long long written;
-  int failed;
   int error;
   const char *stage;
-  const char *ntfs_error;
-  const char *resume_error;
+  const char *error_code;
   char error_message[256];
 } upload_context_t;
-
-static const char *
-upload_error_message(upload_context_t *ctx) {
-  if(!ctx->error_message[0]) {
-    snprintf(ctx->error_message, sizeof(ctx->error_message), "%s failed%s%s: %s",
-             ctx->stage ? ctx->stage : "upload",
-             ctx->target[0] ? " for " : "",
-             ctx->target[0] ? ctx->target : "",
-             strerror(ctx->error ? ctx->error : EIO));
-  }
-  return ctx->error_message;
-}
 
 static int
 upload_write(upload_context_t *ctx, const char *data, size_t size) {
@@ -172,12 +158,8 @@ upload_flush(upload_context_t *ctx) {
     error = upload_write(ctx, ctx->buffer, ctx->buffered);
     if(!error) ctx->buffered = 0;
   }
-  if(error) {
-    ctx->failed = 1;
-    ctx->error = error;
-    return -1;
-  }
-  return 0;
+  ctx->error = error;
+  return error ? -1 : 0;
 }
 
 /* Caller holds g_tasks_lock, including when the last file completes. */
@@ -214,8 +196,14 @@ finish_upload_task_locked(file_task_t *task, task_state_t state, const char *cur
 
 static void
 finish_upload_context_error(upload_context_t *ctx) {
-  ctx->failed = 1;
-  if(!ctx->ntfs_error) ctx->ntfs_error = usbntfs_error();
+  /* Save the same failure for the task and HTTP response before cleanup. */
+  if(!ctx->error) ctx->error = EIO;
+  if(!ctx->error_code) ctx->error_code = usbntfs_error();
+  if(!ctx->error_message[0]) {
+    snprintf(ctx->error_message, sizeof(ctx->error_message), "%s failed%s%s: %s",
+             ctx->stage ? ctx->stage : "upload", ctx->target[0] ? " for " : "",
+             ctx->target, strerror(ctx->error));
+  }
   /* Keep the task slot until the writer and temporary file are both gone. */
   upload_writer_stop(ctx, 0);
   if(ctx->fd >= 0) {
@@ -223,14 +211,13 @@ finish_upload_context_error(upload_context_t *ctx) {
     ctx->fd = -1;
   }
   if(ctx->temp[0]) unlink(ctx->temp);
-  upload_error_message(ctx);
   if(!ctx->task) return;
   pthread_mutex_lock(&g_tasks_lock);
   finish_upload_task_locked(ctx->task,
                      ctx->error == ECANCELED ? TASK_CANCELED : TASK_FAILED,
                      ctx->target[0] ? ctx->target : NULL,
                      ctx->error == ECANCELED ? "canceled" : ctx->error_message,
-                     ctx->resume_error ? ctx->resume_error : ctx->ntfs_error);
+                     ctx->error_code);
   pthread_mutex_unlock(&g_tasks_lock);
 }
 
@@ -482,39 +469,33 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
   ctx->task = task;
   pthread_mutex_unlock(&g_tasks_lock);
   if(task && task_cancel_requested(task)) {
-    ctx->failed = 1;
     ctx->error = ECANCELED;
     goto fail;
   }
   if(!task && (start || index || MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-WFM-Task-ID") ||
                has_active_task())) {
-    ctx->failed = 1;
     ctx->error = EBUSY;
     goto fail;
   }
   ctx->stage = "validating target path";
   if(!base || !rel || path_join_relative(ctx->target, sizeof(ctx->target),
                                          base, rel)) {
-    ctx->failed = 1;
     ctx->error = errno ? errno : EINVAL;
     goto fail;
   }
   ctx->stage = "creating target folders";
   if(ensure_parent_dirs(base, rel)) {
-    ctx->failed = 1;
     ctx->error = errno ? errno : EACCES;
     goto fail;
   }
   ctx->stage = "checking target path";
   if(!lstat(ctx->target, &st)) {
     if(S_ISDIR(st.st_mode) || !overwrite || strcmp(overwrite, "1")) {
-      ctx->failed = 1;
       ctx->error = S_ISDIR(st.st_mode) ? EISDIR : EEXIST;
       goto fail;
     }
   } else if(errno != ENOENT) {
-    ctx->failed = 1;
-    ctx->error = errno;
+    ctx->error = errno ? errno : EIO;
     goto fail;
   }
   ctx->stage = "checking target permissions";
@@ -523,7 +504,6 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
                            arg, sizeof(arg))) {
     snprintf(ctx->error_message, sizeof(ctx->error_message), "%s",
              error[0] ? error : "target is not writable");
-    ctx->failed = 1;
     ctx->error = errno ? errno : EACCES;
     goto fail;
   }
@@ -538,8 +518,7 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
      (start && (!ctx->resumable || task->resume_action != RESUME_CONTINUE || !offset || start[strspn(start, "0123456789")] ||
                 offset >= ctx->expected || !length ||
                 strtoull(length, NULL, 10) != ctx->expected - offset))) {
-    ctx->failed = 1;
-    ctx->resume_error = "upload_mismatch";
+    ctx->error_code = "upload_mismatch";
     ctx->error = EINVAL;
     goto fail;
   }
@@ -548,7 +527,6 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
                         code, sizeof(code), arg, sizeof(arg))) {
     snprintf(ctx->error_message, sizeof(ctx->error_message), "%s",
              error[0] ? error : "not enough target space");
-    ctx->failed = 1;
     ctx->error = errno ? errno : ENOSPC;
     goto fail;
   }
@@ -560,26 +538,23 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     if(ctx->fd >= 0) {
       strcpy(ctx->temp, part);
       ctx->written = offset;
-    } else if(offset || errno == EEXIST) ctx->resume_error = "upload_mismatch";
+    } else if(offset || errno == EEXIST) ctx->error_code = "upload_mismatch";
   } else {
     ctx->fd = open_temp_file(ctx->target, ctx->temp, sizeof(ctx->temp));
   }
   if(ctx->fd < 0) {
-    ctx->failed = 1;
-    ctx->error = errno;
+    ctx->error = errno ? errno : EIO;
     goto fail;
   }
   ctx->stage = "preallocating temporary file";
   /* Never run empty-file preallocation on a verified prefix. */
   ctx->output.temp = ctx->temp;
   if(!offset && size_text && transfer_prepare_output(ctx->fd, ctx->expected, &ctx->output) < 0) {
-    ctx->failed = 1;
-    ctx->error = errno;
+    ctx->error = errno ? errno : EIO;
     goto fail;
   }
   ctx->stage = "allocating upload buffer";
   if(!(ctx->buffer = upload_alloc_buffer(ctx))) {
-    ctx->failed = 1;
     ctx->error = ENOMEM;
     goto fail;
   }
@@ -589,10 +564,10 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
 fail:
   free_paths(checked_dirs, checked_dir_count);
   free(base); free(rel); free(overwrite); free(size_text);
-  if(ctx->failed) {
+  if(ctx->error) {
     if(offset) ctx->temp[0] = 0; /* Setup failed before writing the saved prefix. */
     finish_upload_context_error(ctx);
-    errno = ctx->error ? ctx->error : EIO;
+    errno = ctx->error;
     return -1;
   }
   ctx->stage = "writing file";
@@ -603,11 +578,10 @@ int
 filemgr_upload_data(void *upload_ctx, const char *data, size_t size) {
   upload_context_t *ctx = upload_ctx;
 
-  if(!ctx || ctx->failed) {
+  if(!ctx || ctx->error) {
     return -1;
   }
   if(ctx->task && task_cancel_requested(ctx->task)) {
-    ctx->failed = 1;
     ctx->error = ECANCELED;
     finish_upload_context_error(ctx);
     return -1;
@@ -635,13 +609,10 @@ filemgr_upload_finish(struct MHD_Connection *conn, void *upload_ctx) {
   if(!ctx) {
     return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid path");
   }
-  int already_failed = ctx->failed;
+  int already_failed = ctx->error != 0;
   if(already_failed) goto report_error;
   ctx->stage = "writing file";
-  if(ctx->buffered && upload_flush(ctx)) {
-    ctx->error = ctx->error ? ctx->error : EIO;
-    goto done;
-  }
+  if(upload_flush(ctx)) goto done;
   ctx->error = upload_writer_stop(ctx, 1);
   if(ctx->error) goto done;
   if(ctx->task && task_cancel_requested(ctx->task)) {
@@ -699,7 +670,7 @@ done:
 report_error:
   /* Use this upload's saved error even if teardown touched the disk. */
   usbntfs_clear_error();
-  errno = ctx->error ? ctx->error : EIO;
+  errno = ctx->error;
   int canceled = errno == ECANCELED;
   unsigned int status = MHD_HTTP_INTERNAL_SERVER_ERROR;
   if(canceled || (already_failed && (errno == EEXIST || errno == EBUSY))) {
@@ -707,8 +678,7 @@ report_error:
   } else if(already_failed && errno == ENOSPC) {
     status = MHD_HTTP_INSUFFICIENT_STORAGE;
   }
-  const char *code = ctx->resume_error ? ctx->resume_error :
-                     ctx->ntfs_error ? ctx->ntfs_error : "upload_failed";
+  const char *code = ctx->error_code ? ctx->error_code : "upload_failed";
   return send_json_error_detail(conn, status, canceled ? "canceled" : ctx->error_message,
                                 canceled ? NULL : code, ctx->target[0] ? ctx->target : NULL);
 }
@@ -717,8 +687,8 @@ report_error:
  * free of extra I/O, and publish the prefix only after trimming preallocation. */
 static int
 save_partial(upload_context_t *ctx) {
-  int save = ctx->resumable && !ctx->failed && !task_cancel_requested(ctx->task);
-  if(save && ctx->buffered && upload_flush(ctx)) save = 0;
+  int save = ctx->resumable && !ctx->error && !task_cancel_requested(ctx->task);
+  if(save && upload_flush(ctx)) save = 0;
   if(upload_writer_stop(ctx, save)) save = 0;
   if(save) save = transfer_checkpoint(ctx->fd, ctx->written, ctx->expected);
   if(close(ctx->fd)) save = 0;

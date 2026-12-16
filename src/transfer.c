@@ -205,8 +205,10 @@ transfer_reader_close(transfer_reader_t *p) {
   errno = error;
 }
 
-static transfer_reader_t *
-transfer_reader_create(int fd, uint64_t start, uint64_t size, file_task_t *task) {
+transfer_reader_t *
+transfer_reader_start(int fd, uint64_t start, uint64_t size, uint64_t file_size, file_task_t *task) {
+  /* A single buffer cannot overlap reads. Use direct I/O for short ranges. */
+  if(!transfer_use_pipeline(file_size) || size <= TRANSFER_READ_BUFFER_SIZE) return NULL;
   transfer_reader_t *p = calloc(1, sizeof(*p));
   if(!p) return NULL;
   p->fd = fd; p->task = task; p->start = start; p->size = size; p->position = start;
@@ -233,18 +235,10 @@ transfer_reader_create(int fd, uint64_t start, uint64_t size, file_task_t *task)
 }
 
 transfer_reader_t *
-transfer_reader_start(int fd, uint64_t start, uint64_t size, file_task_t *task) {
-  return transfer_use_pipeline(start + size) && size > TRANSFER_READ_BUFFER_SIZE ?
-    transfer_reader_create(fd, start, size, task) : NULL;
-}
-
-transfer_reader_t *
 transfer_http_reader_start(int fd, uint64_t start, uint64_t size, uint64_t file_size, file_task_t *task) {
   if(!wfm_fd_remote(fd)) return NULL;
   wfm_set_transfer_size(fd, file_size);
-  /* A single buffer cannot overlap reads; avoid a worker for header probes. */
-  return transfer_use_pipeline(file_size) && size > TRANSFER_READ_BUFFER_SIZE ?
-    transfer_reader_create(fd, start, size, task) : NULL;
+  return transfer_reader_start(fd, start, size, file_size, task);
 }
 
 ssize_t
