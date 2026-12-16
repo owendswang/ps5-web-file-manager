@@ -1,0 +1,93 @@
+diff --git a/lib/md5.c b/lib/md5.c
+--- a/lib/md5.c
++++ b/lib/md5.c
+@@ -30,4 +30,24 @@
+ #ifdef CURL_HAVE_MD5
+
+-#ifdef USE_OPENSSL_MD5
++#ifdef USE_WFM_DIGEST
++#undef HAVE_CONFIG_H
++#include "libsmb2/lib/md5.h"
++typedef struct MD5Context my_md5_ctx;
++static CURLcode my_md5_init(void *ctx)
++{
++  MD5Init(ctx);
++  return CURLE_OK;
++}
++static CURLcode my_md5_update(void *ctx, const void *input, size_t len)
++{
++  if(len > UINT_MAX) return CURLE_BAD_FUNCTION_ARGUMENT;
++  MD5Update(ctx, input, (unsigned)len);
++  return CURLE_OK;
++}
++static CURLcode my_md5_final(uint8_t *digest, void *ctx)
++{
++  MD5Final(digest, ctx);
++  return CURLE_OK;
++}
++#elif defined(USE_OPENSSL_MD5)
+ #include <openssl/evp.h>
+diff --git a/lib/sha256.c b/lib/sha256.c
+--- a/lib/sha256.c
++++ b/lib/sha256.c
+@@ -31,4 +31,20 @@
+ #ifdef CURL_HAVE_SHA256
+
+-#ifdef USE_OPENSSL_SHA256
++#ifdef USE_WFM_DIGEST
++#undef HAVE_CONFIG_H
++#include "libsmb2/lib/sha.h"
++typedef SHA256Context my_sha256_ctx;
++static CURLcode my_sha256_init(void *ctx)
++{
++  return SHA256Reset(ctx) ? CURLE_FAILED_INIT : CURLE_OK;
++}
++static CURLcode my_sha256_update(void *ctx, const void *input, size_t len)
++{
++  return SHA256Input(ctx, input, len) ? CURLE_BAD_FUNCTION_ARGUMENT : CURLE_OK;
++}
++static CURLcode my_sha256_final(uint8_t *digest, void *ctx)
++{
++  return SHA256Result(ctx, digest) ? CURLE_BAD_FUNCTION_ARGUMENT : CURLE_OK;
++}
++#elif defined(USE_OPENSSL_SHA256)
+ #include <openssl/evp.h>
+diff --git a/lib/curl_sha512_256.c b/lib/curl_sha512_256.c
+--- a/lib/curl_sha512_256.c
++++ b/lib/curl_sha512_256.c
+@@ -30,5 +30,34 @@
+ #ifdef CURL_HAVE_SHA512_256
+
+-#ifdef USE_OPENSSL_SHA512_256
++#ifdef USE_WFM_DIGEST
++#undef HAVE_CONFIG_H
++#include "libsmb2/lib/sha.h"
++typedef SHA512Context Curl_sha512_256_ctx;
++static CURLcode my_sha512_256_init(void *ctx)
++{
++  /* FIPS 180-4 section 5.3.6.2: SHA-512/256 has its own initial state. */
++  static const uint64_t iv[8] = {
++    0x22312194fc2bf72cULL, 0x9f555fa3c84c64c2ULL,
++    0x2393b86b6f53b151ULL, 0x963877195940eabdULL,
++    0x96283ee2a88effe3ULL, 0xbe5e1e2553863992ULL,
++    0x2b0199fc2c85b8aaULL, 0x0eb72ddc81c52ca2ULL
++  };
++  SHA512Context *sha = ctx;
++  if(SHA512Reset(sha)) return CURLE_FAILED_INIT;
++  memcpy(sha->Intermediate_Hash, iv, sizeof(iv));
++  return CURLE_OK;
++}
++static CURLcode my_sha512_256_update(void *ctx, const void *input, size_t len)
++{
++  return SHA512Input(ctx, input, len) ? CURLE_BAD_FUNCTION_ARGUMENT : CURLE_OK;
++}
++static CURLcode my_sha512_256_final(uint8_t *digest, void *ctx)
++{
++  uint8_t full[SHA512HashSize];
++  if(SHA512Result(ctx, full)) return CURLE_BAD_FUNCTION_ARGUMENT;
++  memcpy(digest, full, CURL_SHA512_256_DIGEST_LEN);
++  return CURLE_OK;
++}
++#elif defined(USE_OPENSSL_SHA512_256)
+
+ /* Context type used for SHA-512/256 calculations */

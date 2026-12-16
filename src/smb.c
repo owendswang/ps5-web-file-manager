@@ -24,11 +24,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
-#include <smb2/libsmb2-dcerpc-srvsvc.h>
 #include <smb2/libsmb2-raw.h>
 #include <smb2/smb2-errors.h>
 
 #define SMB_CONNECTION_MAX 64
+#define SMB_TIMEOUT_SECONDS 30 /* Allow sleeping disks to spin up. */
 #if WFM_DEBUG
 #define SMB_DEBUG(...) do { fprintf(stderr, "SMB "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while(0)
 #else
@@ -255,14 +255,14 @@ static struct smb2_context *connect_address(const smb_address_t *a) {
   for(int attempt = 0; attempt < (a->password[0] ? 1 : 2); attempt++) {
     struct smb2_context *ctx = smb2_init_context();
     if(!ctx) { errno = ENOMEM; return NULL; }
-    smb2_set_timeout(ctx, 5);
+    smb2_set_timeout(ctx, SMB_TIMEOUT_SECONDS);
     smb2_set_user(ctx, a->user);
     smb2_set_password(ctx, attempt ? NULL : a->password);
     smb2_set_security_mode(ctx, SMB2_NEGOTIATE_SIGNING_ENABLED);
     if(a->domain[0]) smb2_set_domain(ctx, a->domain);
-    SMB_DEBUG("connect server=%s share=%s user=%s domain=%s auth=%s password=%s signing=enabled timeout=5s",
+    SMB_DEBUG("connect server=%s share=%s user=%s domain=%s auth=%s password=%s signing=enabled timeout=%ds",
               a->server, a->share, a->user, a->domain[0] ? a->domain : "(default)",
-              attempt ? "anonymous" : "NTLM", a->password[0] ? "present" : "empty");
+              attempt ? "anonymous" : "NTLM", a->password[0] ? "present" : "empty", SMB_TIMEOUT_SECONDS);
     int result = smb2_connect_share(ctx, a->server, a->share, a->user);
     if(result >= 0) {
       int fd = smb2_get_fd(ctx);
@@ -337,7 +337,7 @@ int storage_remote_address(const char *path,smb_address_t *address) {
 typedef struct share_enum_result {
   int done;
   int status;
-  struct srvsvc_NetrShareEnum_rep *reply;
+  struct smb2_share_enum_reply *reply;
 } share_enum_result_t;
 
 static void share_enum_cb(struct smb2_context *ctx, int status, void *data, void *opaque) {
@@ -409,7 +409,7 @@ enum MHD_Result api_smb_shares(struct MHD_Connection *conn, const char *body, si
   smb_lock();
   struct smb2_context *ctx = connect_address(&a);
   share_enum_result_t result = {0};
-  int status = ctx ? smb2_share_enum_async(ctx, SHARE_INFO_1, share_enum_cb, &result) : -errno;
+  int status = ctx ? smb2_share_enum_async(ctx, SMB2_SHARE_INFO_1, share_enum_cb, &result) : -errno;
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);
   while(ctx && !status && !result.done) {
@@ -419,21 +419,20 @@ enum MHD_Result api_smb_shares(struct MHD_Connection *conn, const char *body, si
     if(ready < 0) { status = -errno; break; }
     status = smb2_service(ctx, pfd.revents);
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if(!result.done && now.tv_sec - start.tv_sec >= 15) status = -ETIMEDOUT;
+    if(!result.done && now.tv_sec - start.tv_sec >= SMB_TIMEOUT_SECONDS) status = -ETIMEDOUT;
   }
   if(!status) status = result.status;
   if(!status && !result.reply) status = -EIO;
   strbuf_t json = {0};
   if(!status) {
     strbuf_append(&json, "{\"ok\":true,\"shares\":[");
-    struct srvsvc_SHARE_INFO_1_CONTAINER *shares = &result.reply->ses.ShareInfo.Level1;
+    const struct smb2_share_info_1 *shares = result.reply->share_info.info_1;
     int first = 1;
-    for(uint32_t i = 0; shares->Buffer && i < shares->EntriesRead; i++) {
-      struct srvsvc_SHARE_INFO_1 *share = &shares->Buffer->share_info_1[i];
-      if((share->type & 3) != SHARE_TYPE_DISKTREE || !share->netname.utf8) continue;
+    for(uint32_t i = 0; shares && i < result.reply->entries_read; i++) {
+      if((shares[i].type & 3) != SMB2_SHARE_TYPE_DISKTREE || !shares[i].netname) continue;
       if(!first) strbuf_append(&json, ",");
       first = 0;
-      json_escape(&json, share->netname.utf8);
+      json_escape(&json, shares[i].netname);
     }
     strbuf_append(&json, "]}");
   }

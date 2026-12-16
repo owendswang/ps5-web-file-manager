@@ -39,14 +39,19 @@ FULLSCREEN_INPUTS := $(FULLSCREEN_HEAD) $(wildcard vendor/browser-fullscreen/src
 SMB2_HEAD   := $(shell if test -f vendor/libsmb2/.git; then git -C vendor/libsmb2 rev-parse --git-path HEAD; fi)
 SMB2_INPUTS := $(SMB2_HEAD) $(wildcard vendor/libsmb2/CMakeLists.txt vendor/libsmb2/cmake/* vendor/libsmb2/lib/* vendor/libsmb2/include/*.h vendor/libsmb2/include/smb2/*)
 SMB2_CMAKE_FLAGS := -DBUILD_SHARED_LIBS=OFF -DENABLE_LIBKRB5=OFF -DENABLE_GSSAPI=OFF -DENABLE_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+SMB2_CMAKE_FLAGS += -DENABLE_UTILS=OFF -DENABLE_LIBDCERPC=OFF
 SMB2_LINUX_LIB := .build-smb2/linux/build/lib/libsmb2.a
 SMB2_PS5_LIB := .build-smb2/ps5/build/lib/libsmb2.a
 CURL_HEAD := $(shell git -C vendor/curl rev-parse --git-path HEAD 2>/dev/null)
-CURL_INPUTS := $(CURL_HEAD) $(wildcard vendor/curl/lib/*.[ch] vendor/curl/CMake/*.cmake) vendor/curl/CMakeLists.txt
+CURL_INPUTS := $(CURL_HEAD) $(wildcard vendor/curl/CMakeLists.txt vendor/curl/CMake/*.cmake vendor/curl/include/curl/*.h vendor/curl/lib/*.[ch] vendor/curl/lib/vauth/*.[ch])
+# WebDAV Digest uses the hash implementations already linked from libsmb2.
+CURL_INPUTS += vendor/libsmb2/lib/md5.h vendor/libsmb2/lib/sha.h
+CURL_CFLAGS := -ffunction-sections -fdata-sections -I$(CURDIR)/vendor
+CURL_CFLAGS += -DUSE_WFM_DIGEST -DCURL_HAVE_MD5 -DCURL_HAVE_SHA256 -DCURL_HAVE_SHA512_256
 CURL_LIB := .build-curl/ps5/lib/libcurl.a
 CURL_LINUX_LIB := .build-curl/linux/lib/libcurl.a
 CURL_FLAGS := -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DCURL_ENABLE_EXPORT_TARGET=OFF -DCURL_USE_PKGCONFIG=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_USE_LIBSSH=OFF -DCURL_USE_GSSAPI=OFF -DCURL_ZLIB=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_LDAPS=ON -DCURL_DISABLE_DICT=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_GOPHER=ON -DCURL_DISABLE_MQTT=ON -DCURL_DISABLE_RTSP=ON -DCURL_DISABLE_FILE=ON -DENABLE_THREADED_RESOLVER=OFF -DCMAKE_BUILD_TYPE=MinSizeRel
-CURL_FLAGS += -DCURL_DISABLE_IPFS=ON -DCURL_DISABLE_WEBSOCKETS=ON -DCURL_DISABLE_ALTSVC=ON -DCURL_DISABLE_HSTS=ON -DCURL_DISABLE_COOKIES=ON -DCURL_DISABLE_PROXY=ON -DCURL_ENABLE_NTLM=OFF
+CURL_FLAGS += -DCURL_DISABLE_IPFS=ON -DCURL_DISABLE_WEBSOCKETS=ON -DCURL_DISABLE_ALTSVC=ON -DCURL_DISABLE_HSTS=ON -DCURL_DISABLE_COOKIES=ON -DCURL_DISABLE_PROXY=ON
 CURL_FLAGS += -DCURL_DISABLE_MIME=ON -DCURL_DISABLE_FORM_API=ON -DCURL_DISABLE_NETRC=ON -DCURL_DISABLE_AWS=ON -DCURL_DISABLE_PROGRESS_METER=ON
 CURL_FLAGS += -DCURL_ENABLE_SSL=OFF -DCURL_USE_OPENSSL=OFF -DCURL_USE_MBEDTLS=OFF
 # Keep FTP, HTTP/WebDAV and Basic/Digest; omit unused APIs and connection features.
@@ -55,7 +60,7 @@ CURL_FLAGS += -DCURL_DISABLE_BINDLOCAL=ON -DCURL_DISABLE_SOCKETPAIR=ON -DCURL_DI
 # Verbose tracing is unused; curl's error buffer and our debug logs remain available.
 CURL_FLAGS += -DCURL_DISABLE_VERBOSE_STRINGS=ON -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DBUILD_EXAMPLES=OFF -DENABLE_CURL_MANUAL=OFF
 NTFS_HEAD := $(shell git -C vendor/ntfs-3g rev-parse --git-path HEAD 2>/dev/null)
-NTFS_INPUTS := $(NTFS_HEAD) $(wildcard vendor/ntfs-3g/libntfs-3g/*.[ch] vendor/ntfs-3g/include/ntfs-3g/*.h) vendor/ntfs-3g/configure.ac
+NTFS_INPUTS := $(NTFS_HEAD) $(wildcard vendor/ntfs-3g/configure.ac vendor/ntfs-3g/libntfs-3g/*.[ch] vendor/ntfs-3g/include/ntfs-3g/*.h)
 NTFS_FLAGS := --disable-shared --enable-static --disable-ntfs-3g --disable-ntfsprogs --disable-plugins --disable-crypto --disable-ldconfig
 NTFS_LIB := .build-ntfs/ps5/libntfs-3g/.libs/libntfs-3g.a
 NTFS_LINUX_LIB := .build-ntfs/linux/libntfs-3g/.libs/libntfs-3g.a
@@ -72,22 +77,18 @@ endif
 GEN_SRCS    := $(patsubst assets/%,gen/%, $(ASSETS:=.c))
 
 CFLAGS := -Oz -flto=thin -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Werror -ffunction-sections -fdata-sections -Isrc -DVERSION_TAG=\"$(VERSION_TAG)\" -DTITLE_ID=\"$(TITLE_ID)\"
-CFLAGS += `$(PKG_CONFIG) libmicrohttpd --cflags`
+# Use the headers matching our static libraries before the SDK's copies.
+VENDOR_CFLAGS := -Ivendor/libsmb2/include -Ivendor/curl/include -Ivendor/yxml -I.build-ntfs/source/include -DCURL_STATICLIB
+CFLAGS += $(VENDOR_CFLAGS) `$(PKG_CONFIG) libmicrohttpd --cflags`
 CFLAGS += -DWFM_DEBUG=$(PS5_DEBUG) -DWFM_SETTINGS=$(WFM_SETTINGS)
 # Fullscreen release flags: fast native anchors only; live plan & safe scan omitted.
 CFLAGS += -DFULLSCREEN_LIVE_PLAN=0
-CFLAGS += -Ivendor/libsmb2/include
-CFLAGS += -Ivendor/curl/include -Ivendor/yxml -DCURL_STATICLIB
-CFLAGS += -I.build-ntfs/source/include
 LDFLAGS := -Wl,--gc-sections
 LDADD  := `$(PKG_CONFIG) libmicrohttpd --libs`
 LDADD  += -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceFsInternalForVsh
 LINUX_CFLAGS := -O2 -flto=auto -Wall -Werror -Isrc -DVERSION_TAG=\"$(VERSION_TAG)\" -DTITLE_ID=\"$(TITLE_ID)\"
-LINUX_CFLAGS += `$(HOST_PKG_CONFIG) libmicrohttpd --cflags`
+LINUX_CFLAGS += $(VENDOR_CFLAGS) `$(HOST_PKG_CONFIG) libmicrohttpd --cflags`
 LINUX_CFLAGS += -DWFM_DEBUG=1 -DWFM_SETTINGS=$(WFM_SETTINGS)
-LINUX_CFLAGS += -Ivendor/libsmb2/include
-LINUX_CFLAGS += -Ivendor/curl/include -Ivendor/yxml -DCURL_STATICLIB
-LINUX_CFLAGS += -I.build-ntfs/source/include
 LINUX_LDADD := `$(HOST_PKG_CONFIG) libmicrohttpd --libs` -pthread
 
 .PHONY: all debug linux deps linux-deps clean force-copy
@@ -126,14 +127,15 @@ $(BIN): $(PS5_BUILD_BIN) force-copy
 $(LINUX_BIN): $(LINUX_BUILD_BIN) force-copy
 	cp $< $@
 
-$(PS5_BUILD_BIN): $(PS5_SRCS) $(HEADERS) $(GEN_SRCS) assets/icon0.png assets/param.json Makefile $(SMB2_PS5_LIB) $(CURL_LIB) $(NTFS_LIB) .build-fullscreen/source.stamp
+# Keep libcurl before libsmb2 for static linking.
+$(PS5_BUILD_BIN): $(PS5_SRCS) $(HEADERS) $(GEN_SRCS) assets/icon0.png assets/param.json Makefile $(CURL_LIB) $(SMB2_PS5_LIB) $(NTFS_LIB) .build-fullscreen/source.stamp
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(SMB2_PS5_LIB) $(CURL_LIB) $(NTFS_LIB) $(LDADD)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.a,$^) $(LDADD)
 	$(STRIP) $@
 
-$(LINUX_BUILD_BIN): $(LINUX_SRCS) $(HEADERS) $(GEN_SRCS) Makefile $(SMB2_LINUX_LIB) $(CURL_LINUX_LIB) $(NTFS_LINUX_LIB)
+$(LINUX_BUILD_BIN): $(LINUX_SRCS) $(HEADERS) $(GEN_SRCS) Makefile $(CURL_LINUX_LIB) $(SMB2_LINUX_LIB) $(NTFS_LINUX_LIB)
 	@mkdir -p $(dir $@)
-	$(HOST_CC) $(LINUX_CFLAGS) -o $@ $(filter %.c,$^) $(SMB2_LINUX_LIB) $(CURL_LINUX_LIB) $(NTFS_LINUX_LIB) $(LINUX_LDADD)
+	$(HOST_CC) $(LINUX_CFLAGS) -o $@ $(filter %.c %.a,$^) $(LINUX_LDADD)
 	$(HOST_STRIP) $@
 
 .build-fullscreen/source.stamp: Makefile patches/browser-fullscreen-embed.patch .gitmodules $(FULLSCREEN_INPUTS)
@@ -147,18 +149,24 @@ $(LINUX_BUILD_BIN): $(LINUX_SRCS) $(HEADERS) $(GEN_SRCS) Makefile $(SMB2_LINUX_L
 .build-fullscreen/hbc_patch.c: .build-fullscreen/source.stamp
 	@test -f $@
 
-.build-smb2/%/source.stamp: Makefile patches/libsmb2-rename-replace.patch .gitmodules $(SMB2_INPUTS)
-	@test -f vendor/libsmb2/include/smb2/libsmb2.h || \
-	  (echo "Initialize libsmb2 with: git submodule update --init --recursive" >&2; exit 1)
-	rm -rf .build-smb2/$*/source
-	mkdir -p .build-smb2/$*/source
-	cp -R vendor/libsmb2/. .build-smb2/$*/source/
-	rm -f .build-smb2/$*/source/.git
-	git apply --directory=.build-smb2/$*/source patches/libsmb2-rename-replace.patch
+# Patch a build copy only. The first prerequisite is the patch file.
+define prepare_vendor
+	@test -f vendor/$(1)/$(2) || \
+	  (echo "Initialize $(1) with: git submodule update --init --recursive" >&2; exit 1)
+	rm -rf $(@D)/source
+	mkdir -p $(@D)/source
+	cp -R vendor/$(1)/. $(@D)/source/
+	rm -rf $(@D)/source/.git
+	git apply --directory=$(@D)/source $<
+endef
+
+.build-smb2/%/source.stamp: patches/libsmb2-rename-replace.patch Makefile .gitmodules $(SMB2_INPUTS)
+	$(call prepare_vendor,libsmb2,include/smb2/libsmb2.h)
 	touch $@
 
 $(SMB2_LINUX_LIB): .build-smb2/linux/source.stamp
-	$(CMAKE) -S .build-smb2/linux/source -B .build-smb2/linux/build $(SMB2_CMAKE_FLAGS) -DCMAKE_C_COMPILER="$(HOST_CC)"
+	$(CMAKE) -S .build-smb2/linux/source -B .build-smb2/linux/build $(SMB2_CMAKE_FLAGS) \
+	  -DENABLE_LIBQUIC=OFF -DENABLE_RDMA=OFF -DCMAKE_C_COMPILER="$(HOST_CC)"
 	$(CMAKE) --build .build-smb2/linux/build --target smb2 --parallel 4
 
 $(SMB2_PS5_LIB): .build-smb2/ps5/source.stamp
@@ -171,36 +179,37 @@ $(SMB2_PS5_LIB): .build-smb2/ps5/source.stamp
 	  '-DCMAKE_C_FLAGS_RELEASE=-Oz -DNDEBUG'
 	$(CMAKE) --build .build-smb2/ps5/build --target smb2 --parallel 4
 
-$(CURL_LINUX_LIB): $(CURL_INPUTS) Makefile
-	$(CMAKE) -S vendor/curl -B .build-curl/linux $(CURL_FLAGS) -DCMAKE_C_FLAGS='-ffunction-sections -fdata-sections'
+.build-curl/source.stamp: patches/curl-digest.patch Makefile .gitmodules $(CURL_INPUTS)
+	$(call prepare_vendor,curl,CMakeLists.txt)
+	# Older build trees cached vendor/curl as their CMake source directory.
+	rm -f .build-curl/linux/CMakeCache.txt .build-curl/ps5/CMakeCache.txt
+	touch $@
+
+$(CURL_LINUX_LIB): .build-curl/source.stamp
+	$(CMAKE) -S .build-curl/source -B .build-curl/linux $(CURL_FLAGS) -DCMAKE_C_FLAGS='$(CURL_CFLAGS)'
 	$(CMAKE) --build .build-curl/linux --target libcurl_static --parallel 4
 
-$(CURL_LIB): $(CURL_INPUTS) Makefile
-	$(CMAKE) -S vendor/curl -B .build-curl/ps5 $(CURL_FLAGS) \
+$(CURL_LIB): .build-curl/source.stamp
+	$(CMAKE) -S .build-curl/source -B .build-curl/ps5 $(CURL_FLAGS) \
 	  -DCMAKE_SYSTEM_NAME=FreeBSD -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
 	  -DCMAKE_C_COMPILER=$(PS5_PAYLOAD_SDK)/bin/prospero-clang \
 	  -DCMAKE_FIND_ROOT_PATH=$(PS5_PAYLOAD_SDK)/target -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
 	  '-DCMAKE_C_FLAGS_MINSIZEREL=-Oz -DNDEBUG' \
-	  -DCMAKE_C_FLAGS='-flto=thin -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables' \
+	  -DCMAKE_C_FLAGS='$(CURL_CFLAGS) -flto=thin -fno-unwind-tables -fno-asynchronous-unwind-tables' \
 	  -DCMAKE_AR=$(PS5_PAYLOAD_SDK)/bin/prospero-ar -DCMAKE_RANLIB=$(PS5_PAYLOAD_SDK)/bin/prospero-ranlib
 	$(CMAKE) --build .build-curl/ps5 --target libcurl_static --parallel 4
 
-.build-ntfs/source.stamp: $(NTFS_INPUTS) patches/ntfs-3g-library.patch .gitmodules
-	@test -f vendor/ntfs-3g/libntfs-3g/volume.c || (echo "Initialize ntfs-3g submodule first" >&2; exit 1)
-	rm -rf .build-ntfs/source
-	mkdir -p .build-ntfs/source
-	cp -R vendor/ntfs-3g/. .build-ntfs/source/
-	rm -f .build-ntfs/source/.git
-	git apply --directory=.build-ntfs/source patches/ntfs-3g-library.patch
+.build-ntfs/source.stamp: patches/ntfs-3g-library.patch Makefile .gitmodules $(NTFS_INPUTS)
+	$(call prepare_vendor,ntfs-3g,libntfs-3g/volume.c)
 	cd .build-ntfs/source && autoreconf -fi
 	touch $@
 
-$(NTFS_LINUX_LIB): .build-ntfs/source.stamp Makefile
+$(NTFS_LINUX_LIB): .build-ntfs/source.stamp
 	mkdir -p .build-ntfs/linux
 	cd .build-ntfs/linux && ../source/configure $(NTFS_FLAGS) CC="$(HOST_CC)" CFLAGS='-Os -ffunction-sections -fdata-sections'
 	$(MAKE) -C .build-ntfs/linux/libntfs-3g -j4
 
-$(NTFS_LIB): .build-ntfs/source.stamp Makefile
+$(NTFS_LIB): .build-ntfs/source.stamp
 	mkdir -p .build-ntfs/ps5
 	cd .build-ntfs/ps5 && ../source/configure $(NTFS_FLAGS) --host=x86_64-unknown-freebsd \
 	  CC="$(PS5_PAYLOAD_SDK)/bin/prospero-clang" AR="$(PS5_PAYLOAD_SDK)/bin/prospero-ar" \
