@@ -40,7 +40,7 @@ let downloadAck = 0;
 let uploadXhr = null;
 let L = {};
 
-const APP_VERSION = "v1.17";
+const APP_VERSION = "v1.18";
 // Keep the existing storage prefix so saved passwords remain readable.
 const REMOTE_PASSWORD_KEY = "ps5-web-file-mgr:smb-password:";
 const remotePasswords = {};
@@ -193,16 +193,16 @@ function loadLanguage() {
 }
 
 function t(key, params) {
-  let text = L[key] || key;
-  for (const name in params || {}) {
-    text = text.replace(new RegExp("\\{" + name + "\\}", "g"), params[name]);
-  }
-  return text;
+  const text = L[key] || key;
+  if (!params) return text;
+  // Insert names literally, including '$&' and text resembling another placeholder.
+  return text.replace(/\{(\w+)\}/g, (token, name) =>
+    Object.prototype.hasOwnProperty.call(params, name) ? params[name] : token);
 }
 
 function backendErrorText(code, arg, fallback) {
   if (!code) return fallback || t("backendError");
-  const params = { path: arg || "", arg: arg || "" };
+  const params = { path: arg ? displayPath(arg) : "", arg: arg || "" };
   if (code === "no_space") {
     const parts = String(arg || "").split(",");
     params.required = formatBytes(parts[0] || 0, false);
@@ -1909,14 +1909,13 @@ async function actionNewText() {
   if (input === null) return;
   const name = input.trim();
   if (!name) return;
-  const item = { name, path: pathJoin(dir, name), type: "-" };
 
   try {
     setBusy(true);
     setStatus(t("creatingText"));
     const data = await api("/api/text/create", { path: dir, name });
     setBusy(false);
-    showTextEditor(item, "", data.version);
+    showTextEditor(data, "", data.version);
   } catch (err) {
     setBusy(false);
     const message = t("createTextFailed", { error: err.message });
@@ -3019,7 +3018,10 @@ async function pollTasksOnce() {
   const settingsAtStart = settings;
   try {
     const acknowledgeDownload = downloadAck;
-    const data = await api("/api/tasks", acknowledgeDownload ? { download_ack: acknowledgeDownload } : undefined);
+    const params = {};
+    if (acknowledgeDownload) params.download_ack = acknowledgeDownload;
+    if (trackedIdAtStart) params.tracked_id = trackedIdAtStart;
+    const data = await api("/api/tasks", params);
     if (!settingsSaveBtn.disabled && settings === settingsAtStart) syncSettings(data.settings);
     if (downloadAck === acknowledgeDownload) downloadAck = 0;
     if ((trackedTask ? trackedTask.id : 0) !== trackedIdAtStart) {

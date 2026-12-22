@@ -52,40 +52,30 @@ request_value(struct MHD_Connection *conn, const char *header,
   return value ? value : query_value(conn, query);
 }
 
-static int
-hex_value(char c) {
-  if(c >= '0' && c <= '9') return c - '0';
-  if(c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if(c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
+/* libcurl owns the temporary buffer. Callers keep their malloc'd storage. */
+int
+url_decode_inplace(char *text) {
+  if(!strchr(text, '%')) return 0;
+  int length;
+  char *decoded = curl_easy_unescape(NULL, text, 0, &length);
+  if(!decoded) { errno = ENOMEM; return -1; }
+  int invalid = memchr(decoded, 0, (size_t)length) != NULL;
+  if(!invalid) memcpy(text, decoded, (size_t)length + 1);
+  curl_free(decoded);
+  if(invalid) { errno = EINVAL; return -1; }
+  return 0;
 }
 
 char *
 form_decode(const char *src, size_t len) {
+  if(len > INT_MAX || memchr(src, 0, len)) { errno = EINVAL; return NULL; }
   char *out = malloc(len + 1);
-  size_t i;
-  size_t j = 0;
-
-  if(!out) {
-    return NULL;
-  }
-  for(i = 0; i < len; i++) {
-    if(src[i] == '+') {
-      out[j++] = ' ';
-    } else if(src[i] == '%' && i + 2 < len) {
-      int hi = hex_value(src[i + 1]);
-      int lo = hex_value(src[i + 2]);
-      if(hi >= 0 && lo >= 0) {
-        out[j++] = (char)((hi << 4) | lo);
-        i += 2;
-      } else {
-        out[j++] = src[i];
-      }
-    } else {
-      out[j++] = src[i];
-    }
-  }
-  out[j] = 0;
+  if(!out) return NULL;
+  memcpy(out, src, len);
+  out[len] = 0;
+  /* Only literal form '+' means space. A %2B must survive as '+'. */
+  for(char *p = out; (p = strchr(p, '+')); p++) *p = ' ';
+  if(url_decode_inplace(out)) { free(out); return NULL; }
   return out;
 }
 
@@ -112,15 +102,6 @@ body_form_value(const char *body, size_t body_size, const char *key) {
     }
     if(eq - start == key_len && !strncmp(body + start, key, key_len)) {
       size_t value_start = eq + (eq < end);
-      size_t i;
-      for(i = value_start; i < end; i++) {
-        if(body[i] == '\0' ||
-           (body[i] == '%' && i + 2 < end && body[i + 1] == '0' &&
-            body[i + 2] == '0')) {
-          errno = EINVAL;
-          return NULL;
-        }
-      }
       return form_decode(body + value_start, end - value_start);
     }
   }
@@ -245,10 +226,7 @@ path_basename_copy(const char *path, char *out, size_t size) {
   }
   memcpy(out, base, len);
   out[len] = 0;
-  if(net_path(path)) {
-    char *decoded=curl_easy_unescape(NULL,out,0,NULL);
-    if(decoded) { snprintf(out,size,"%s",decoded); curl_free(decoded); }
-  }
+  if(net_path(path)) (void)url_decode_inplace(out);
 }
 
 int

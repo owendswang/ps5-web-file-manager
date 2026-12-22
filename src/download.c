@@ -1,3 +1,6 @@
+#include <archive.h>
+#include <archive_entry.h>
+#include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -22,7 +25,6 @@ typedef struct tar_frame {
   char path[PATH_MAX];
   char name[PATH_MAX];
   DIR *dir;
-  int header_sent;
   struct tar_frame *next;
 } tar_frame_t;
 
@@ -31,19 +33,19 @@ typedef struct tar_stream {
   char **paths;
   size_t path_count;
   size_t path_index;
-  size_t stack_depth;
   tar_frame_t *stack;
   int fd;
   transfer_reader_t *reader;
   uint64_t file_position;
   char current_file[PATH_MAX];
   unsigned long long file_remaining;
-  size_t file_padding;
-  size_t pad_remaining;
-  char *pending;
-  size_t pending_size;
+  struct archive *writer;
+  struct archive_entry *entry;
+  strbuf_t pending;
   size_t pending_offset;
-  int final_blocks;
+  const char *payload;
+  size_t payload_left;
+  int finished;
   int done;
   int error;
 } tar_stream_t;
@@ -57,100 +59,47 @@ download_task_request_error(struct MHD_Connection *conn, file_task_t *task,
   return send_json_error(conn, status, msg);
 }
 
-static int
-tar_checksum(char *header) {
-  int sum = 0;
-  int i;
-
-  memset(header + 148, ' ', 8);
-  for(i = 0; i < 512; i++) {
-    sum += (unsigned char)header[i];
+/* MHD pulls bytes, libarchive pushes them. Queue only headers and padding.
+ * Unfiltered file data already occupies MHD's output buffer. */
+static la_ssize_t
+tar_output(struct archive *writer, void *cls, const void *data, size_t size) {
+  tar_stream_t *s = cls;
+  if(s->payload) {
+    if(data != s->payload || size > s->payload_left) {
+      archive_set_error(writer, EIO, "unexpected TAR output");
+      return -1;
+    }
+    s->payload += size;
+    s->payload_left -= size;
+  } else {
+    if(strbuf_reserve(&s->pending, size)) {
+      archive_set_error(writer, ENOMEM, "TAR buffer allocation failed");
+      return -1;
+    }
+    memcpy(s->pending.data + s->pending.len, data, size);
+    s->pending.len += size;
   }
-  snprintf(header + 148, 8, "%06o", sum);
-  header[154] = 0;
-  header[155] = ' ';
-  return 0;
+  return (la_ssize_t)size;
 }
 
 static int
-tar_split_name(const char *name, char *out_name, size_t out_name_size,
-               char *prefix, size_t prefix_size) {
-  size_t len = strlen(name);
-  const char *slash;
-
-  memset(out_name, 0, out_name_size);
-  memset(prefix, 0, prefix_size);
-  if(len < out_name_size) {
-    strcpy(out_name, name);
-    return 0;
-  }
-  for(slash = name + len; slash > name; slash--) {
-    size_t prefix_len;
-    size_t name_len;
-
-    if(*slash != '/') {
-      continue;
-    }
-    prefix_len = (size_t)(slash - name);
-    name_len = len - prefix_len - 1;
-    if(prefix_len < prefix_size && name_len > 0 && name_len < out_name_size) {
-      memcpy(prefix, name, prefix_len);
-      prefix[prefix_len] = 0;
-      memcpy(out_name, slash + 1, name_len + 1);
-      return 0;
-    }
-  }
+tar_error(tar_stream_t *s) {
+  int error = archive_errno(s->writer);
+  errno = error > 0 ? error : EIO;
   return -1;
 }
 
-static void
-tar_write_header(char *header, const char *name, const char *prefix,
-                 unsigned int mode, unsigned long long size,
-                 unsigned long long mtime, char type) {
-  memcpy(header, name, strlen(name));
-  snprintf(header + 100, 8, "%07o", mode);
-  snprintf(header + 108, 8, "%07o", 0);
-  snprintf(header + 116, 8, "%07o", 0);
-  snprintf(header + 124, 12, "%011llo", size);
-  snprintf(header + 136, 12, "%011llo", mtime);
-  header[156] = type;
-  memcpy(header + 257, "ustar", 5);
-  memcpy(header + 263, "00", 2);
-  if(prefix) {
-    memcpy(header + 345, prefix, strlen(prefix));
-  }
-  tar_checksum(header);
-}
-
 static int
-tar_queue_header(tar_stream_t *s, const char *name, const struct stat *st,
-                 char type) {
-  char tar_name[100], prefix[155];
-  unsigned int mode = (unsigned int)(st->st_mode & 07777);
-  unsigned long long size = type == '0' ? (unsigned long long)st->st_size : 0;
-  unsigned long long mtime = (unsigned long long)st->st_mtime;
-  size_t record = 0, extended = 0;
-
-  if(tar_split_name(name, tar_name, sizeof(tar_name), prefix, sizeof(prefix))) {
-    /* A PAX record starts with its own byte length, including those digits. */
-    record = strlen(name) + sizeof(" path=\n");
-    for(size_t limit = 10; record >= limit; limit *= 10) record++;
-    extended = 512 + (record + 511) / 512 * 512;
-    strcpy(tar_name, type == '5' ? "entry/" : "entry");
-    prefix[0] = 0;
-  }
-  s->pending = calloc(1, extended + 512);
-  if(!s->pending) {
-    errno = ENOMEM;
-    return -1;
-  }
-  if(extended) {
-    tar_write_header(s->pending, "PaxHeader", NULL, 0644, record, mtime, 'x');
-    snprintf(s->pending + 512, record + 1, "%zu path=%s\n", record, name);
-  }
-  tar_write_header(s->pending + extended, tar_name, prefix, mode, size, mtime, type);
-  s->pending_size = extended + 512;
-  s->pending_offset = 0;
+tar_init(tar_stream_t *s) {
+  s->writer = archive_write_new();
+  s->entry = archive_entry_new();
+  if(!s->writer || !s->entry) { errno = ENOMEM; return -1; }
+  /* Preserve the filesystem's filename bytes regardless of the C locale. */
+  if(archive_write_set_format_pax_restricted(s->writer) != ARCHIVE_OK ||
+     archive_write_set_format_option(s->writer, "pax", "hdrcharset", "BINARY") != ARCHIVE_OK ||
+     archive_write_set_bytes_per_block(s->writer, 0) != ARCHIVE_OK ||
+     archive_write_open(s->writer, s, NULL, tar_output, NULL) != ARCHIVE_OK)
+    return tar_error(s);
   return 0;
 }
 
@@ -173,7 +122,6 @@ tar_push_dir(tar_stream_t *s, const char *path, const char *name) {
   }
   frame->next = s->stack;
   s->stack = frame;
-  s->stack_depth++;
   return 0;
 }
 
@@ -185,9 +133,6 @@ tar_pop_dir(tar_stream_t *s) {
     return;
   }
   s->stack = frame->next;
-  if(s->stack_depth) {
-    s->stack_depth--;
-  }
   if(frame->dir) {
     closedir(frame->dir);
   }
@@ -201,19 +146,20 @@ tar_start_path(tar_stream_t *s, const char *path, const char *name) {
   if(lstat(path, &st)) {
     return -1;
   }
-  if(S_ISDIR(st.st_mode)) {
-    char dir_name[PATH_MAX];
-    snprintf(dir_name, sizeof(dir_name), "%s%s", name,
-             name[strlen(name) - 1] == '/' ? "" : "/");
-    return tar_push_dir(s, path, dir_name);
-  }
-  if(!S_ISREG(st.st_mode)) {
+  int directory = S_ISDIR(st.st_mode);
+  if(!directory && !S_ISREG(st.st_mode)) {
     errno = ENOTSUP;
     return -1;
   }
-  if(tar_queue_header(s, name, &st, '0')) {
-    return -1;
-  }
+  archive_entry_clear(s->entry);
+  archive_entry_set_pathname(s->entry, name);
+  archive_entry_set_filetype(s->entry, directory ? AE_IFDIR : AE_IFREG);
+  archive_entry_set_perm(s->entry, st.st_mode & 07777);
+  archive_entry_set_mtime(s->entry, st.st_mtime, 0);
+  archive_entry_set_size(s->entry, directory ? 0 : st.st_size);
+  if(archive_write_header(s->writer, s->entry) != ARCHIVE_OK) return tar_error(s);
+  if(directory) return tar_push_dir(s, path, name);
+  if(!st.st_size) return 0;
   s->fd = open(path, O_RDONLY);
   if(s->fd < 0) {
     return -1;
@@ -222,47 +168,19 @@ tar_start_path(tar_stream_t *s, const char *path, const char *name) {
   s->file_remaining = (unsigned long long)st.st_size;
   s->file_position = 0;
   s->reader = transfer_http_reader_start(s->fd, 0, s->file_remaining, s->file_remaining, s->task);
-  s->file_padding = (size_t)((512 - ((unsigned long long)st.st_size % 512)) % 512);
-  if(!s->file_remaining) {
-    close(s->fd);
-    s->fd = -1;
-    s->current_file[0] = 0;
-  }
   return 0;
 }
 
 static int
 tar_prepare_next(tar_stream_t *s) {
-  while(!s->pending && s->fd < 0 && !s->done) {
+  while(!s->pending.len && s->fd < 0 && !s->finished) {
     if(s->task && task_cancel_requested(s->task)) {
       errno = ECANCELED;
       return -1;
     }
-    if(s->pad_remaining) {
-      size_t size = s->pad_remaining > 512 ? 512 : s->pad_remaining;
-      s->pending = calloc(1, size);
-      if(!s->pending) {
-        errno = ENOMEM;
-        return -1;
-      }
-      s->pending_size = size;
-      s->pending_offset = 0;
-      s->pad_remaining -= size;
-      return 0;
-    }
     if(s->stack) {
       tar_frame_t *frame = s->stack;
       const char *name;
-      struct stat st;
-
-      if(!frame->header_sent) {
-        frame->header_sent = 1;
-        if(lstat(frame->path, &st) ||
-           tar_queue_header(s, frame->name, &st, '5')) {
-          return -1;
-        }
-        return 0;
-      }
       while((name = wfm_readdir_name(frame->dir))) {
         char child[PATH_MAX];
         char child_name[PATH_MAX];
@@ -289,18 +207,8 @@ tar_prepare_next(tar_stream_t *s) {
       }
       continue;
     }
-    if(s->final_blocks < 2) {
-      s->pending = calloc(1, 512);
-      if(!s->pending) {
-        errno = ENOMEM;
-        return -1;
-      }
-      s->pending_size = 512;
-      s->pending_offset = 0;
-      s->final_blocks++;
-      return 0;
-    }
-    s->done = 1;
+    if(archive_write_close(s->writer) != ARCHIVE_OK) return tar_error(s);
+    s->finished = 1;
   }
   return 0;
 }
@@ -313,28 +221,31 @@ tar_read(void *cls, uint64_t pos, char *buf, size_t max) {
   char progress_current[PATH_MAX] = {0};
   (void)pos;
 
+  if(s->error) return MHD_CONTENT_READER_END_WITH_ERROR;
   while(out < max && !s->done) {
     if(s->task && task_cancel_requested(s->task)) {
       s->error = ECANCELED;
-      return out ? (ssize_t)out : MHD_CONTENT_READER_END_WITH_ERROR;
+      return MHD_CONTENT_READER_END_WITH_ERROR;
     }
     if(tar_prepare_next(s)) {
       s->error = errno ? errno : EIO;
-      return out ? (ssize_t)out : MHD_CONTENT_READER_END_WITH_ERROR;
+      return MHD_CONTENT_READER_END_WITH_ERROR;
     }
-    if(s->pending) {
-      size_t left = s->pending_size - s->pending_offset;
+    if(s->pending.len) {
+      size_t left = s->pending.len - s->pending_offset;
       size_t take = left < max - out ? left : max - out;
-      memcpy(buf + out, s->pending + s->pending_offset, take);
+      memcpy(buf + out, s->pending.data + s->pending_offset, take);
       s->pending_offset += take;
       out += take;
-      if(s->pending_offset >= s->pending_size) {
-        free(s->pending);
-        s->pending = NULL;
-        s->pending_size = 0;
-        s->pending_offset = 0;
+      if(s->pending_offset == s->pending.len) {
+        s->pending.len = s->pending_offset = 0;
+        s->done = s->finished;
       }
       continue;
+    }
+    if(s->finished) {
+      s->done = 1;
+      break;
     }
     if(s->fd >= 0) {
       size_t want = max - out;
@@ -343,13 +254,17 @@ tar_read(void *cls, uint64_t pos, char *buf, size_t max) {
         want = (size_t)s->file_remaining;
       }
       n = transfer_read_at(s->reader, s->fd, buf + out, want, s->file_position);
-      if(n < 0) {
-        s->error = errno;
-        return out ? (ssize_t)out : MHD_CONTENT_READER_END_WITH_ERROR;
+      if(n <= 0) {
+        s->error = n < 0 && errno ? errno : EIO;
+        return MHD_CONTENT_READER_END_WITH_ERROR;
       }
-      if(!n) {
+      s->payload = buf + out;
+      s->payload_left = (size_t)n;
+      la_ssize_t written = archive_write_data(s->writer, s->payload, (size_t)n);
+      s->payload = NULL;
+      if(written != n || s->payload_left) {
         s->error = EIO;
-        return out ? (ssize_t)out : MHD_CONTENT_READER_END_WITH_ERROR;
+        return MHD_CONTENT_READER_END_WITH_ERROR;
       }
       out += (size_t)n;
       s->file_remaining -= (unsigned long long)n;
@@ -365,8 +280,10 @@ tar_read(void *cls, uint64_t pos, char *buf, size_t max) {
         close(s->fd);
         s->fd = -1;
         s->current_file[0] = 0;
-        s->pad_remaining = s->file_padding;
-        s->file_padding = 0;
+        if(archive_write_finish_entry(s->writer) != ARCHIVE_OK) {
+          s->error = EIO;
+          return MHD_CONTENT_READER_END_WITH_ERROR;
+        }
       }
     }
   }
@@ -409,7 +326,11 @@ tar_close(void *cls) {
       task_update(s->task, TASK_FAILED, current, 0, "client disconnected");
     }
   }
-  free(s->pending);
+  /* Closing an incomplete entry would zero-fill the rest of the file. */
+  if(s->writer && !s->finished) archive_write_fail(s->writer);
+  archive_write_free(s->writer);
+  archive_entry_free(s->entry);
+  free(s->pending.data);
   free_paths(s->paths, s->path_count);
   free(s);
 }
@@ -440,15 +361,13 @@ prepare_download_task(file_task_t *task) {
 static size_t
 append_truncated_name(char *out, size_t size, size_t len, const char *name,
                       size_t limit) {
-  while(*name && len < limit && len + 1 < size) {
-    unsigned char c = (unsigned char)*name;
-    out[len++] = *name++;
-    if(c >= 0x80) {
-      while((*name & 0xc0) == 0x80 && len < limit && len + 1 < size) {
-        out[len++] = *name++;
-      }
-    }
-  }
+  if(len >= size || len >= limit) return len;
+  if(limit >= size) limit = size - 1;
+  size_t n = strnlen(name, limit - len);
+  /* Back up to the start of a UTF-8 character split by the byte limit. */
+  while(n && (name[n] & 0xc0) == 0x80) n--;
+  memcpy(out + len, name, n);
+  len += n;
   out[len] = 0;
   return len;
 }
@@ -460,19 +379,14 @@ download_archive_name(char *out, size_t size, char **paths, size_t count) {
   size_t i;
 
   out[0] = 0;
-  if(count == 1) {
-    path_basename_copy(paths[0], name, sizeof(name));
-    append_truncated_name(out, size, 0, name, DOWNLOAD_ARCHIVE_NAME_LIMIT);
-  } else {
-    for(i = 0; i < count && len < DOWNLOAD_ARCHIVE_NAME_LIMIT; i++) {
-      path_basename_copy(paths[i], name, sizeof(name));
-      if(i && len + 1 < DOWNLOAD_ARCHIVE_NAME_LIMIT && len + 1 < size) {
-        out[len++] = ' ';
-        out[len] = 0;
-      }
-      len = append_truncated_name(out, size, len, name,
-                                  DOWNLOAD_ARCHIVE_NAME_LIMIT);
-    }
+  for(i = 0; i < count && len < DOWNLOAD_ARCHIVE_NAME_LIMIT; i++) {
+    path_basename_copy(paths[i], name, sizeof(name));
+    size_t start = len + (len != 0);
+    size_t end = append_truncated_name(out, size, start, name,
+                                       DOWNLOAD_ARCHIVE_NAME_LIMIT);
+    if(end == start) break;
+    if(len) out[len] = ' ';
+    len = end;
   }
   if(!out[0]) {
     snprintf(out, size, "download");
@@ -495,41 +409,15 @@ header_quoted_filename(char *out, size_t size, const char *name) {
   return len;
 }
 
-static size_t
-header_percent_filename(char *out, size_t size, const char *name) {
-  static const char hex[] = "0123456789ABCDEF";
-  size_t len = 0;
-
-  while(*name && len + 1 < size) {
-    unsigned char c = (unsigned char)*name++;
-    int safe = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-               (c >= 'a' && c <= 'z') || c == '.' || c == '_' || c == '-';
-    if(safe) {
-      out[len++] = (char)c;
-    } else {
-      if(len + 3 >= size) {
-        break;
-      }
-      out[len++] = '%';
-      out[len++] = hex[c >> 4];
-      out[len++] = hex[c & 15];
-    }
-  }
-  out[len] = 0;
-  return len;
-}
-
 void
 add_download_filename_header(struct MHD_Response *resp, const char *name) {
   char quoted[PATH_MAX];
-  char encoded[PATH_MAX * 3];
-  char header[PATH_MAX * 4];
-
+  char header[PATH_MAX * 4 + 64];
+  char *encoded = curl_easy_escape(NULL, name, 0);
   header_quoted_filename(quoted, sizeof(quoted), name);
-  header_percent_filename(encoded, sizeof(encoded), name);
-  snprintf(header, sizeof(header),
-           "attachment; filename=\"%s\"; filename*=UTF-8''%s",
-           quoted, encoded);
+  snprintf(header, sizeof(header), "attachment; filename=\"%s\"%s%s",
+           quoted, encoded ? "; filename*=UTF-8''" : "", encoded ? encoded : "");
+  curl_free(encoded);
   MHD_add_response_header(resp, "Content-Disposition", header);
 }
 
@@ -696,22 +584,18 @@ api_download(struct MHD_Connection *conn) {
   }
   stream->fd = -1;
   stream->task = task;
-  stream->paths = NULL;
-  stream->path_count = count;
-  stream->paths = calloc(count, sizeof(char *));
-  if(!stream->paths) {
+  if(tar_init(stream) || !(stream->paths = calloc(count, sizeof(char *)))) {
+    stream->error = errno ? errno : ENOMEM;
     tar_close(stream);
-    task_update(task, TASK_FAILED, task->src, 0, "out of memory");
-    return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
+    return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "TAR initialization failed");
   }
   for(size_t i = 0; i < count; i++) {
-    stream->paths[i] = strdup(paths[i]);
-    if(!stream->paths[i]) {
-      stream->path_count = i;
+    if(!(stream->paths[i] = strdup(paths[i]))) {
+      stream->error = ENOMEM;
       tar_close(stream);
-      task_update(task, TASK_FAILED, task->src, 0, "out of memory");
       return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
     }
+    stream->path_count++;
   }
   resp = MHD_create_response_from_callback(MHD_SIZE_UNKNOWN,
                                            TRANSFER_HTTP_BUFFER_SIZE,

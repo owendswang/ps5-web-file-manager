@@ -46,14 +46,11 @@ typedef struct net_file {
 static net_file_t *files[NET_FILES];
 static net_dir_t *directories;
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
-static int curl_init_error;
 static struct curl_slist ftp_utf8 = {(char *)"*OPTS UTF8 ON",NULL};
 static struct curl_slist ftp_space = {(char *)"*SITE DF",NULL};
 static _Thread_local char last_error[CURL_ERROR_SIZE];
 static _Thread_local CURLcode last_curl_error;
 
-static void init_curl(void) { curl_init_error = curl_global_init(CURL_GLOBAL_DEFAULT); }
 int net_path(const char *p) {
   return p && (!strncmp(p,"ftp://",6) || !strncmp(p,"webdav://",9) ||
     !strncmp(p,"dav://",6) || !strncmp(p,"http://",7));
@@ -104,8 +101,7 @@ int net_parse_address(const char *input, smb_address_t *a) {
   CURLU *url=NULL;
   int result=-1;
   memset(a,0,sizeof(*a));
-  pthread_once(&curl_once,init_curl);
-  if(curl_init_error || !net_path(input) || !clean_component(input)) { errno=EINVAL; return -1; }
+  if(!net_path(input) || !clean_component(input)) { errno=EINVAL; return -1; }
   if(transport_url(input,transport,sizeof(transport)))return -1;
   const char *authority=strstr(transport,"://")+3, *path=strchr(authority,'/');
   size_t base=path?(size_t)(path-transport):strlen(transport);

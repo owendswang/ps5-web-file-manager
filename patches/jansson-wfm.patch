@@ -1,0 +1,50 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -278,4 +278,7 @@
+ # Add the lib sources.
+-file(GLOB JANSSON_SRC src/*.c)
++# WFM only loads metadata and serializes scalar fields.
++set(JANSSON_SRC src/load.c src/dump.c src/error.c src/hashtable.c
++    src/hashtable_seed.c src/memory.c src/strbuffer.c src/strconv.c
++    src/utf.c src/value.c)
+ if (NOT USE_DTOA)
+    list(FILTER JANSSON_SRC EXCLUDE REGEX ".*dtoa\\.c$")
+diff --git a/cmake/jansson_config.h.cmake b/cmake/jansson_config.h.cmake
+--- a/cmake/jansson_config.h.cmake
++++ b/cmake/jansson_config.h.cmake
+@@ -68,5 +68,5 @@
+ /* Maximum recursion depth for parsing JSON input.
+    This limits the depth of e.g. array-within-array constructions. */
+-#define JSON_PARSER_MAX_DEPTH 2048
++#define JSON_PARSER_MAX_DEPTH 64
+
+ #endif
+diff --git a/src/load.c b/src/load.c
+--- a/src/load.c
++++ b/src/load.c
+@@ -67,5 +67,6 @@
+     strbuffer_t saved_text;
+     size_t flags;
+     size_t depth;
++    size_t remaining;
+     int token;
+     union {
+@@ -779,4 +780,10 @@
+     lex->depth++;
++    /* Bound the metadata tree independently of the input byte limit. */
++    if (!lex->remaining) {
++        error_set(error, lex, json_error_out_of_memory, "too many metadata values");
++        return NULL;
++    }
++    lex->remaining--;
+     if (lex->depth > JSON_PARSER_MAX_DEPTH) {
+         error_set(error, lex, json_error_stack_overflow, "maximum parsing depth reached");
+         return NULL;
+@@ -851,5 +858,6 @@
+     json_t *result;
+
+     lex->depth = 0;
++    lex->remaining = 4096;
+
+     lex_scan(lex, error);

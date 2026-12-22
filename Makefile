@@ -13,7 +13,7 @@ ifeq ($(MAKECMDGOALS),)
   endif
 endif
 
-VERSION_TAG := v1.17
+VERSION_TAG := v1.18
 TITLE_ID    := FMGR88888
 PYTHON      ?= python3
 CMAKE       ?= cmake
@@ -65,6 +65,23 @@ NTFS_INPUTS := $(NTFS_HEAD) $(wildcard vendor/ntfs-3g/configure.ac vendor/ntfs-3
 NTFS_FLAGS := --disable-shared --enable-static --disable-ntfs-3g --disable-ntfsprogs --disable-plugins --disable-crypto --disable-ldconfig
 NTFS_LIB := .build-ntfs/ps5/libntfs-3g/.libs/libntfs-3g.a
 NTFS_LINUX_LIB := .build-ntfs/linux/libntfs-3g/.libs/libntfs-3g.a
+ARCHIVE_LIB := .build-libarchive/ps5/libarchive/libarchive.a
+ARCHIVE_LINUX_LIB := .build-libarchive/linux/libarchive/libarchive.a
+ARCHIVE_HEAD := $(shell if test -f vendor/libarchive/.git; then git -C vendor/libarchive rev-parse --git-path HEAD; fi)
+JANSSON_LIB := .build-jansson/ps5/lib/libjansson.a
+JANSSON_LINUX_LIB := .build-jansson/linux/lib/libjansson.a
+JANSSON_HEAD := $(shell if test -f vendor/jansson/.git; then git -C vendor/jansson rev-parse --git-path HEAD; fi)
+ARCHIVE_DISABLED := OPENSSL MD LIBB2 LZ4 LZMA ZSTD ZLIB BZip2 LIBXML2 BSDXML EXPAT \
+                    PCREPOSIX PCRE2POSIX TAR CPIO CAT UNZIP XATTR ACL ICONV TEST INSTALL
+ARCHIVE_FLAGS := -DBUILD_SHARED_LIBS=OFF $(foreach opt,$(ARCHIVE_DISABLED),-DENABLE_$(opt)=OFF)
+JANSSON_FLAGS := -DJANSSON_BUILD_SHARED_LIBS=OFF -DJANSSON_EXAMPLES=OFF -DJANSSON_BUILD_DOCS=OFF \
+                 -DJANSSON_WITHOUT_TESTS=ON -DJANSSON_INSTALL=OFF -DUSE_DTOA=OFF
+FORMAT_FLAGS := -DCMAKE_BUILD_TYPE=MinSizeRel
+FORMAT_LINUX := -DCMAKE_C_COMPILER=$(HOST_CC) '-DCMAKE_C_FLAGS=-ffunction-sections -fdata-sections'
+FORMAT_PS5 := -DCMAKE_SYSTEM_NAME=FreeBSD -DCMAKE_C_COMPILER=$(CC) -DCMAKE_AR=$(AR) -DCMAKE_RANLIB=$(RANLIB) \
+              -DCMAKE_FIND_ROOT_PATH=$(PS5_SYSROOT) -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+              '-DCMAKE_C_FLAGS_MINSIZEREL=-Oz -DNDEBUG' \
+              '-DCMAKE_C_FLAGS=-flto=thin -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables'
 LINUX_SRCS  := $(COMMON_SRCS)
 BASE_ASSETS := $(filter-out %.dds,$(wildcard assets/*))
 ifeq ($(WFM_SETTINGS),0)
@@ -80,7 +97,8 @@ GEN_SRCS    := $(patsubst assets/%,gen/%, $(ASSETS:=.c))
 CFLAGS := -Oz -flto=thin -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Werror -ffunction-sections -fdata-sections -Isrc -DVERSION_TAG=\"$(VERSION_TAG)\" -DTITLE_ID=\"$(TITLE_ID)\"
 # Use the headers matching our static libraries before the SDK's copies.
 VENDOR_CFLAGS := -Ivendor/libsmb2/include -Ivendor/curl/include -Ivendor/yxml -I.build-ntfs/source/include -DCURL_STATICLIB
-CFLAGS += $(VENDOR_CFLAGS) `$(PKG_CONFIG) libmicrohttpd --cflags`
+VENDOR_CFLAGS += -Ivendor/libarchive/libarchive -DLIBARCHIVE_STATIC
+CFLAGS += $(VENDOR_CFLAGS) -I.build-jansson/ps5/include `$(PKG_CONFIG) libmicrohttpd --cflags`
 CFLAGS += -DWFM_DEBUG=$(PS5_DEBUG) -DWFM_SETTINGS=$(WFM_SETTINGS)
 # Fullscreen release flags: fast native anchors only; live plan & safe scan omitted.
 CFLAGS += -DFULLSCREEN_LIVE_PLAN=0
@@ -88,9 +106,9 @@ LDFLAGS := -Wl,--gc-sections
 LDADD  := `$(PKG_CONFIG) libmicrohttpd --libs`
 LDADD  += -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceFsInternalForVsh
 LINUX_CFLAGS := -O2 -flto=auto -Wall -Werror -Isrc -DVERSION_TAG=\"$(VERSION_TAG)\" -DTITLE_ID=\"$(TITLE_ID)\"
-LINUX_CFLAGS += $(VENDOR_CFLAGS) `$(HOST_PKG_CONFIG) libmicrohttpd --cflags`
+LINUX_CFLAGS += $(VENDOR_CFLAGS) -I.build-jansson/linux/include `$(HOST_PKG_CONFIG) libmicrohttpd --cflags`
 LINUX_CFLAGS += -DWFM_DEBUG=1 -DWFM_SETTINGS=$(WFM_SETTINGS)
-LINUX_LDADD := `$(HOST_PKG_CONFIG) libmicrohttpd --libs` -pthread
+LINUX_LDADD := `$(HOST_PKG_CONFIG) libmicrohttpd --libs` -pthread -Wl,--gc-sections
 
 .PHONY: all debug linux deps linux-deps clean force-copy
 .SECONDARY: .build-smb2/linux/source.stamp .build-smb2/ps5/source.stamp
@@ -118,6 +136,7 @@ clean:
 	rm -rf .build-fullscreen
 	rm -rf .build-curl
 	rm -rf .build-ntfs
+	rm -rf .build-libarchive .build-jansson
 
 gen/%.c: assets/% gen-asset-module.py | gen
 	$(PYTHON) gen-asset-module.py --path $* $< > $@
@@ -129,12 +148,12 @@ $(LINUX_BIN): $(LINUX_BUILD_BIN) force-copy
 	cp $< $@
 
 # Keep libcurl before libsmb2 for static linking.
-$(PS5_BUILD_BIN): $(PS5_SRCS) $(HEADERS) $(GEN_SRCS) assets/icon0.png assets/param.json Makefile $(CURL_LIB) $(SMB2_PS5_LIB) $(NTFS_LIB) .build-fullscreen/source.stamp
+$(PS5_BUILD_BIN): $(PS5_SRCS) $(HEADERS) $(GEN_SRCS) assets/icon0.png assets/param.json Makefile $(CURL_LIB) $(SMB2_PS5_LIB) $(NTFS_LIB) $(ARCHIVE_LIB) $(JANSSON_LIB) .build-fullscreen/source.stamp
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.a,$^) $(LDADD)
 	$(STRIP) $@
 
-$(LINUX_BUILD_BIN): $(LINUX_SRCS) $(HEADERS) $(GEN_SRCS) Makefile $(CURL_LINUX_LIB) $(SMB2_LINUX_LIB) $(NTFS_LINUX_LIB)
+$(LINUX_BUILD_BIN): $(LINUX_SRCS) $(HEADERS) $(GEN_SRCS) Makefile $(CURL_LINUX_LIB) $(SMB2_LINUX_LIB) $(NTFS_LINUX_LIB) $(ARCHIVE_LINUX_LIB) $(JANSSON_LINUX_LIB)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(LINUX_CFLAGS) -o $@ $(filter %.c %.a,$^) $(LINUX_LDADD)
 	$(HOST_STRIP) $@
@@ -160,6 +179,25 @@ define prepare_vendor
 	rm -rf $(@D)/source/.git
 	git apply --directory=$(@D)/source $<
 endef
+
+.build-libarchive/source.stamp: patches/libarchive-wfm.patch Makefile .gitmodules $(ARCHIVE_HEAD) $(wildcard vendor/libarchive/CMakeLists.txt vendor/libarchive/libarchive/*.[ch] vendor/libarchive/libarchive/CMakeLists.txt vendor/libarchive/build/version)
+	$(call prepare_vendor,libarchive,libarchive/archive.h)
+	touch $@
+
+.build-jansson/source.stamp: patches/jansson-wfm.patch Makefile .gitmodules $(JANSSON_HEAD) $(wildcard vendor/jansson/CMakeLists.txt vendor/jansson/src/*.[ch] vendor/jansson/cmake/*.cmake)
+	$(call prepare_vendor,jansson,src/jansson.h)
+	touch $@
+
+$(ARCHIVE_LIB) $(JANSSON_LIB): FORMAT_TOOLCHAIN := $(FORMAT_PS5)
+$(ARCHIVE_LINUX_LIB) $(JANSSON_LINUX_LIB): FORMAT_TOOLCHAIN := $(FORMAT_LINUX)
+
+$(ARCHIVE_LIB) $(ARCHIVE_LINUX_LIB): .build-libarchive/source.stamp
+	$(CMAKE) -S $(<D)/source -B $(dir $(@D)) $(FORMAT_FLAGS) $(FORMAT_TOOLCHAIN) $(ARCHIVE_FLAGS)
+	$(CMAKE) --build $(dir $(@D)) --target archive_static --parallel 4
+
+$(JANSSON_LIB) $(JANSSON_LINUX_LIB): .build-jansson/source.stamp
+	$(CMAKE) -S $(<D)/source -B $(dir $(@D)) $(FORMAT_FLAGS) $(FORMAT_TOOLCHAIN) $(JANSSON_FLAGS)
+	$(CMAKE) --build $(dir $(@D)) --target jansson --parallel 4
 
 .build-smb2/%/source.stamp: patches/libsmb2-wfm.patch Makefile .gitmodules $(SMB2_INPUTS)
 	$(call prepare_vendor,libsmb2,include/smb2/libsmb2.h)

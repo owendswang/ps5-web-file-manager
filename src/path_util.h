@@ -11,6 +11,7 @@ char *query_value(struct MHD_Connection *conn, const char *key);
 char *header_value(struct MHD_Connection *conn, const char *key);
 char *request_value(struct MHD_Connection *conn, const char *header,
                     const char *query);
+int url_decode_inplace(char *text);
 char *form_decode(const char *src, size_t len);
 char *body_form_value(const char *body, size_t body_size, const char *key);
 

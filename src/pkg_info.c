@@ -1,6 +1,7 @@
 #include "pkg_info.h"
 
 #include <errno.h>
+#include <jansson.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,7 +32,6 @@
 #define SFO_MAGIC 0x46535000u
 #define SFO_ENTRY_SIZE 0x10
 #define SFO_ENTRY_MAX 256u
-#define JSON_TOKEN_MAX 4096u
 
 typedef enum pkg_param_type {
   PKG_PARAM_SFO,
@@ -52,20 +52,6 @@ typedef struct pkg_source {
   uint64_t icon_offset;
   uint32_t icon_size;
 } pkg_source_t;
-
-typedef enum json_token_type {
-  JSON_OBJECT,
-  JSON_ARRAY,
-  JSON_STRING,
-  JSON_PRIMITIVE,
-} json_token_type_t;
-
-typedef struct json_token {
-  json_token_type_t type;
-  size_t start;
-  size_t end;
-  int parent;
-} json_token_t;
 
 static uint16_t
 read_le16(const unsigned char *p) {
@@ -294,290 +280,85 @@ append_sfo_fields(strbuf_t *json, const unsigned char *sfo, size_t size, pkg_det
   return 0;
 }
 
-static int
-json_add_token(json_token_t *tokens, size_t *count, json_token_type_t type,
-               size_t start, int parent) {
-  if(*count >= JSON_TOKEN_MAX) return -1;
-  tokens[*count] = (json_token_t){
-    .type = type, .start = start, .end = 0, .parent = parent
-  };
-  return (int)(*count)++;
+static json_t *
+localized_title(json_t *root) {
+  json_t *locales = json_object_get(root, "localizedParameters");
+  const char *language = json_string_value(json_object_get(locales, "defaultLanguage"));
+  json_t *title = language ?
+      json_object_get(json_object_get(locales, language), "titleName") : NULL;
+  if(json_is_string(title)) return title;
+  title = json_object_get(json_object_get(locales, "en-US"), "titleName");
+  if(json_is_string(title)) return title;
+  const char *key;
+  json_t *locale;
+  json_object_foreach(locales, key, locale) {
+    title = json_object_get(locale, "titleName");
+    if(json_is_string(title)) return title;
+  }
+  return NULL;
 }
 
+/* PKG fields are UTF-8 JSON, unlike the byte-preserving filesystem API. */
 static int
-parse_json_tokens(const unsigned char *data, size_t size, json_token_t *tokens,
-                  size_t *token_count) {
-  int parent = -1;
-  size_t count = 0;
-
-  for(size_t i = 0; i < size; i++) {
-    unsigned char c = data[i];
-    if(c == '{' || c == '[') {
-      int index = json_add_token(tokens, &count,
-                                 c == '{' ? JSON_OBJECT : JSON_ARRAY,
-                                 i, parent);
-      if(index < 0) return -1;
-      parent = index;
-    } else if(c == '}' || c == ']') {
-      json_token_type_t type = c == '}' ? JSON_OBJECT : JSON_ARRAY;
-      if(parent < 0 || tokens[parent].type != type) return -1;
-      tokens[parent].end = i + 1;
-      parent = tokens[parent].parent;
-    } else if(c == '"') {
-      int index = json_add_token(tokens, &count, JSON_STRING, i + 1, parent);
-      if(index < 0) return -1;
-      for(i++; i < size && data[i] != '"'; i++) {
-        if(data[i] < 0x20) return -1;
-        if(data[i] == '\\') {
-          if(++i >= size || !strchr("\"\\/bfnrtu", data[i])) return -1;
-          if(data[i] == 'u') {
-            for(unsigned int n = 0; n < 4; n++) {
-              if(++i >= size || !((data[i] >= '0' && data[i] <= '9') ||
-                                  (data[i] >= 'a' && data[i] <= 'f') ||
-                                  (data[i] >= 'A' && data[i] <= 'F'))) return -1;
-            }
-          }
-        }
-      }
-      if(i >= size) return -1;
-      tokens[index].end = i;
-    } else if(c == ':' || c == ',' || c == ' ' || c == '\t' ||
-              c == '\r' || c == '\n') {
-      continue;
-    } else {
-      int index = json_add_token(tokens, &count, JSON_PRIMITIVE, i, parent);
-      if(index < 0) return -1;
-      while(i < size && data[i] != ',' && data[i] != ']' && data[i] != '}' &&
-            data[i] != ' ' && data[i] != '\t' && data[i] != '\r' &&
-            data[i] != '\n') i++;
-      if(tokens[index].start == i) return -1;
-      tokens[index].end = i;
-      i--;
-    }
-  }
-  if(parent >= 0 || !count || tokens[0].type != JSON_OBJECT ||
-     !tokens[0].end) return -1;
-  *token_count = count;
+append_json_bytes(const char *data, size_t size, void *opaque) {
+  strbuf_t *out = opaque;
+  if(strbuf_reserve(out, size)) return -1;
+  memcpy(out->data + out->len, data, size);
+  out->len += size;
+  out->data[out->len] = 0;
   return 0;
 }
 
 static int
-json_token_equals(const unsigned char *data, const json_token_t *token,
-                  const char *text) {
-  size_t length = strlen(text);
-  return token->type == JSON_STRING && token->end - token->start == length &&
-         !memcmp(data + token->start, text, length);
-}
-
-static int
-json_next_child(const json_token_t *tokens, size_t count, int parent,
-                size_t start) {
-  for(size_t i = start; i < count; i++) {
-    if(tokens[i].parent == parent) return (int)i;
-  }
-  return -1;
-}
-
-static int
-json_object_value(const unsigned char *data, const json_token_t *tokens,
-                  size_t count, int object, const char *key) {
-  int item = json_next_child(tokens, count, object, (size_t)object + 1);
-
-  while(item >= 0) {
-    int value = json_next_child(tokens, count, object, (size_t)item + 1);
-    if(value < 0) return -1;
-    if(json_token_equals(data, &tokens[item], key)) return value;
-    item = json_next_child(tokens, count, object, (size_t)value + 1);
-  }
-  return -1;
-}
-
-static int
-json_object_value_token(const unsigned char *data, const json_token_t *tokens,
-                        size_t count, int object, const json_token_t *key) {
-  int item = json_next_child(tokens, count, object, (size_t)object + 1);
-  size_t key_size = key->end - key->start;
-
-  while(item >= 0) {
-    int value = json_next_child(tokens, count, object, (size_t)item + 1);
-    if(value < 0) return -1;
-    if(tokens[item].type == JSON_STRING &&
-       tokens[item].end - tokens[item].start == key_size &&
-       !memcmp(data + tokens[item].start, data + key->start, key_size)) {
-      return value;
-    }
-    item = json_next_child(tokens, count, object, (size_t)value + 1);
-  }
-  return -1;
-}
-
-static void
-append_json_token_string(strbuf_t *json, const unsigned char *data,
-                         const json_token_t *token) {
-  strbuf_append(json, "\"");
-  strbuf_printf(json, "%.*s", (int)(token->end - token->start),
-                data + token->start);
-  strbuf_append(json, "\"");
-}
-
-static void
-append_json_field(strbuf_t *json, const unsigned char *data,
-                  const json_token_t *key, const json_token_t *value,
-                  int *first) {
-  if(!*first) strbuf_append(json, ",");
+append_json_field(strbuf_t *out, const char *name, json_t *value, int *first) {
+  json_t *key = json_string_nocheck(name);
+  if(!key) return -1;
+  /* The preview API always returns strings, including numbers and booleans. */
+  int quote = !json_is_string(value);
+  int result = strbuf_append(out, *first ? "{\"name\":" : ",{\"name\":") ||
+      json_dump_callback(key, append_json_bytes, out, JSON_ENCODE_ANY) ||
+      strbuf_append(out, quote ? ",\"value\":\"" : ",\"value\":") ||
+      json_dump_callback(value, append_json_bytes, out, JSON_ENCODE_ANY) ||
+      strbuf_append(out, quote ? "\"}" : "}");
+  json_decref(key);
   *first = 0;
-  strbuf_append(json, "{\"name\":");
-  append_json_token_string(json, data, key);
-  strbuf_append(json, ",\"value\":");
-  append_json_token_string(json, data, value);
-  strbuf_append(json, "}");
-}
-
-static void
-append_named_json_field(strbuf_t *json, const char *name,
-                        const unsigned char *data, const json_token_t *value,
-                        int *first) {
-  if(!*first) strbuf_append(json, ",");
-  *first = 0;
-  strbuf_append(json, "{\"name\":");
-  json_escape(json, name);
-  strbuf_append(json, ",\"value\":");
-  append_json_token_string(json, data, value);
-  strbuf_append(json, "}");
-}
-
-/* Decode JSON strings for native metadata, including UTF-16 surrogate pairs. */
-static int
-copy_json_string(char *out, size_t capacity, const unsigned char *data, const json_token_t *token) {
-  if(token->type != JSON_STRING) return -1;
-  size_t used = 0;
-  for(size_t i = token->start; i < token->end; i++) {
-    unsigned char bytes[4];
-    size_t length = 1;
-    bytes[0] = data[i];
-    if(data[i] == '\\') {
-      if(++i >= token->end) return -1;
-      if(data[i] == 'u') {
-        unsigned int cp = 0;
-        for(int part = 0; part < 2; part++) {
-          unsigned int unit = 0;
-          for(int n = 0; n < 4; n++) {
-            if(++i >= token->end) return -1;
-            unsigned char c = data[i];
-            if(!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return -1;
-            unit = unit * 16 + (c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
-          }
-          if(!part && unit >= 0xd800 && unit <= 0xdbff) {
-            cp = unit;
-            if(i + 2 >= token->end || data[++i] != '\\' || data[++i] != 'u') return -1;
-            continue;
-          }
-          if(part) {
-            if(unit < 0xdc00 || unit > 0xdfff) return -1;
-            cp = 0x10000 + ((cp - 0xd800) << 10) + unit - 0xdc00;
-          } else {
-            if(unit >= 0xdc00 && unit <= 0xdfff) return -1;
-            cp = unit;
-          }
-          break;
-        }
-        if(!cp) return -1;
-        if(cp < 0x80) bytes[0] = (unsigned char)cp;
-        else if(cp < 0x800) {
-          length = 2; bytes[0] = 0xc0 | (cp >> 6); bytes[1] = 0x80 | (cp & 63);
-        } else if(cp < 0x10000) {
-          length = 3; bytes[0] = 0xe0 | (cp >> 12); bytes[1] = 0x80 | ((cp >> 6) & 63); bytes[2] = 0x80 | (cp & 63);
-        } else {
-          length = 4; bytes[0] = 0xf0 | (cp >> 18); bytes[1] = 0x80 | ((cp >> 12) & 63);
-          bytes[2] = 0x80 | ((cp >> 6) & 63); bytes[3] = 0x80 | (cp & 63);
-        }
-      } else {
-        const char *keys = "bfnrt";
-        const char *escape = strchr(keys, data[i]);
-        bytes[0] = escape ? (unsigned char)"\b\f\n\r\t"[escape - keys] : data[i];
-      }
-    }
-    if(used + length >= capacity) return -1;
-    memcpy(out + used, bytes, length); used += length;
-  }
-  out[used] = 0;
-  return 0;
+  return result;
 }
 
 static int
-append_param_json_fields(strbuf_t *json, const unsigned char *data,
+append_param_json_fields(strbuf_t *out, const unsigned char *data,
                          size_t size, pkg_details_t *details) {
-  json_token_t *tokens = calloc(JSON_TOKEN_MAX, sizeof(*tokens));
-  size_t count = 0;
-  int first = 1;
-  int localized;
-  int title = -1;
-
-  if(!tokens || parse_json_tokens(data, size, tokens, &count)) {
-    free(tokens);
-    return -1;
-  }
-  strbuf_append(json, "[");
-
-  localized = json_object_value(data, tokens, count, 0, "localizedParameters");
-  if(localized >= 0 && tokens[localized].type == JSON_OBJECT) {
-    int language = json_object_value(data, tokens, count, localized,
-                                     "defaultLanguage");
-    int language_data = language >= 0 && tokens[language].type == JSON_STRING ?
-      json_object_value_token(data, tokens, count, localized,
-                              &tokens[language]) : -1;
-    if(language_data >= 0 && tokens[language_data].type == JSON_OBJECT) {
-      title = json_object_value(data, tokens, count, language_data,
-                                "titleName");
-    }
-    if(title < 0) {
-      int english = json_object_value(data, tokens, count, localized, "en-US");
-      if(english >= 0 && tokens[english].type == JSON_OBJECT) {
-        title = json_object_value(data, tokens, count, english, "titleName");
-      }
-    }
-    if(title < 0) {
-      int item = json_next_child(tokens, count, localized,
-                                 (size_t)localized + 1);
-      while(item >= 0 && title < 0) {
-        int value = json_next_child(tokens, count, localized,
-                                    (size_t)item + 1);
-        if(value < 0) break;
-        if(tokens[value].type == JSON_OBJECT) {
-          title = json_object_value(data, tokens, count, value, "titleName");
-        }
-        item = json_next_child(tokens, count, localized, (size_t)value + 1);
-      }
-    }
-  }
-  if(title >= 0 && tokens[title].type == JSON_STRING) {
-    append_named_json_field(json, "titleName", data, &tokens[title], &first);
-    if(details && copy_json_string(details->title, sizeof(details->title), data, &tokens[title])) details->title[0] = 0;
-  }
-
-  for(int item = json_next_child(tokens, count, 0, 1); item >= 0;) {
-    int value = json_next_child(tokens, count, 0, (size_t)item + 1);
-    if(value < 0) break;
-    if(tokens[item].type == JSON_STRING &&
-       (tokens[value].type == JSON_STRING ||
-        tokens[value].type == JSON_PRIMITIVE)) {
-      append_json_field(json, data, &tokens[item], &tokens[value], &first);
-    }
-    item = json_next_child(tokens, count, 0, (size_t)value + 1);
-  }
+  /* Some containers pad the metadata entry with NUL bytes. */
+  while(size && !data[size - 1]) size--;
+  json_t *root = json_loadb((const char *)data, size, JSON_REJECT_DUPLICATES, NULL);
+  int result = -1;
+  if(!json_is_object(root)) goto done;
+  json_t *title = localized_title(root);
   if(details) {
-    int id = json_object_value(data, tokens, count, 0, "contentId");
-    char content_id[37];
-    if(id >= 0 && !copy_json_string(content_id, sizeof(content_id), data, &tokens[id]) && strlen(content_id) == 36)
-      strcpy(details->content_id, content_id);
-    if(!details->title[0]) {
-      int name = json_object_value(data, tokens, count, 0, "titleName");
-      if(name >= 0 && copy_json_string(details->title, sizeof(details->title), data, &tokens[name])) details->title[0] = 0;
-    }
+    json_t *id = json_object_get(root, "contentId");
+    if(json_string_length(id) == 36)
+      memcpy(details->content_id, json_string_value(id), 37);
+    if(!json_string_length(title) || json_string_length(title) >= sizeof(details->title))
+      title = json_object_get(root, "titleName");
+    if(json_is_string(title) && json_string_length(title) < sizeof(details->title))
+      strcpy(details->title, json_string_value(title));
+    result = 0;
+    goto done;
   }
-  strbuf_append(json, "]");
-  free(tokens);
-  return 0;
+
+  int first = 1;
+  if(strbuf_append(out, "[") || (title && append_json_field(out, "titleName", title, &first)))
+    goto done;
+  const char *key;
+  json_t *value;
+  json_object_foreach(root, key, value) {
+    if(json_is_object(value) || json_is_array(value)) continue;
+    if(append_json_field(out, key, value, &first)) goto done;
+  }
+  result = strbuf_append(out, "]");
+done:
+  json_decref(root);
+  return result;
 }
 
 int

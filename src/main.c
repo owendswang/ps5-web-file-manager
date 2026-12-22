@@ -1,3 +1,4 @@
+#include <curl/curl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -128,6 +129,11 @@ main(int argc, char **argv) {
 
   puts(PROCESS_NAME);
   printf("version: %s\n", VERSION_TAG);
+  /* HTTP forms and SMB also use curl's URL codec. Initialize before workers. */
+  if(curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    fputs("libcurl initialization failed\n", stderr);
+    return 1;
+  }
 
 #ifdef __SCE__
   if(archive_helper_autostart()) {

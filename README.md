@@ -57,6 +57,13 @@ export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 
 Initialize the pinned dependencies with `git submodule update --init --recursive`.
 
+Both builds use CMake to build the pinned copies of libarchive and Jansson.
+The Makefile applies `patches/libarchive-wfm.patch` and `patches/jansson-wfm.patch`
+to temporary source copies. The archive build writes uncompressed TAR/PAX
+streams with the original filename bytes. Extraction still uses the separate
+7-Zip helper. Jansson handles PKG metadata and launcher validation, with a
+limit of 4,096 JSON values and 64 nesting levels per document.
+
 Building the NTFS library also requires Autoconf, Automake, Libtool and pkg-config on the build host. FUSE, NTFS utilities and crypto tools are not included.
 
 `make` checks for `libmicrohttpd` before building and runs the installer script automatically if it is missing:
@@ -159,7 +166,9 @@ This project was built with reference to these projects:
 - **[libmicrohttpd](https://ftp.gnu.org/gnu/libmicrohttpd/):** Used as the embedded HTTP server library. It is licensed by GNU under the LGPL; this payload links it as the SDK-provided static library.
 - **[libsmb2](https://github.com/sahlberg/libsmb2):** SMB2/3 client library. License: LGPLv2.1 or later.
 - **[NTFS-3G / libntfs-3g](https://github.com/tuxera/ntfs-3g):** USB NTFS access, by Tuxera and the NTFS-3G contributors. License: GPLv2 or later; used under GPLv3 or later in this project. Original notices are retained in `vendor/ntfs-3g`; build adaptations are in `patches/ntfs-3g-library.patch`.
-- **[curl / libcurl](https://github.com/curl/curl):** FTP and HTTP WebDAV transport, including FTP directory parsing. License: curl license; see `vendor/curl/COPYING`.
+- **[curl / libcurl](https://github.com/curl/curl)** handles FTP, HTTP WebDAV and URL encoding and decoding. See `vendor/curl/COPYING`.
+- **[libarchive](https://github.com/libarchive/libarchive)** writes streaming TAR downloads with PAX extensions for long paths and large files. See `vendor/libarchive/COPYING` and the notices in the individual source files.
+- **[Jansson](https://github.com/akheron/jansson)** parses JSON metadata and serializes preview fields. See `vendor/jansson/LICENSE` (MIT).
 - **[yxml](https://dev.yorhel.nl/yxml):** Small streaming XML parser used for WebDAV responses. License: MIT; see `vendor/yxml/COPYING`.
 - **[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk):** Payload building foundation. License: GPLv3+.
 - **[etaHEN](https://github.com/etaHEN/etaHEN):** ShellUI URI navigation used to return to the PS5 home screen before exit. License: GPLv3.
@@ -171,12 +180,96 @@ The project is distributed under GPLv3 or later, matching the GPLv3+ projects us
 
 Third-party projects retain their own licenses. Do not copy assets or source from the credited projects into another distribution without preserving the corresponding license notices.
 
-The curl, yxml and Hermes-derived metadata retain their original copyright and license notices, also reproduced below for binary distributions.
+The notices below accompany binary distributions of the embedded dependencies.
 
 If distributing binaries, comply with the LGPL terms for libmicrohttpd and libsmb2 in addition to this project's GPL license.
 
 <details>
-<summary>curl, yxml and Hermes copyright and permission notices</summary>
+<summary>libarchive, Jansson, curl, yxml and Hermes copyright and permission notices</summary>
+
+### libarchive
+
+```text
+Copyright (c) 2003-2011 Tim Kientzle
+Copyright (c) 2009-2012,2014 Michihiro NAKAJIMA
+Copyright (c) 2016 Martin Matuska
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR(S) ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR(S) BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+Additional notice for file flag support in `archive_entry.c`
+
+```text
+Copyright (c) 1993
+The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+4. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+```
+
+### Jansson
+
+```text
+Copyright (c) 2009-2024 Petri Lehtinen <petri@digip.org>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
 
 ### curl / libcurl
 

@@ -1508,13 +1508,20 @@ create_task_response(struct MHD_Connection *conn, task_op_t op,
 
 static enum MHD_Result
 api_tasks(struct MHD_Connection *conn) {
+  /* Another browser can fetch a failure before the initiating tab polls.
+   * Save only the latest result, without retaining the job's source list. */
+  static char *last_result;
+  static unsigned long last_id;
   strbuf_t b = {0};
   file_task_t *task;
+  char *tracked_text = query_value(conn, "tracked_id");
+  unsigned long tracked_id = tracked_text ? strtoul(tracked_text, NULL, 10) : 0;
   char *ack_text = query_value(conn, "download_ack");
   unsigned long download_ack = ack_text ? strtoul(ack_text, NULL, 10) : 0;
   time_t now = time(NULL);
   int first = 1;
 
+  free(tracked_text);
   free(ack_text);
   pthread_mutex_lock(&g_tasks_lock);
   strbuf_append(&b, "{\"ok\":true");
@@ -1523,6 +1530,12 @@ api_tasks(struct MHD_Connection *conn) {
   settings_json(&b);
 #endif
   strbuf_append(&b, ",\"tasks\":[");
+  if(last_result && tracked_id == last_id) {
+    strbuf_append(&b, last_result);
+    first = 0;
+    free(last_result);
+    last_result = NULL;
+  }
   for(task = g_tasks; task; task = task->next) {
     if(task->op == TASK_DOWNLOAD && task->id == download_ack && !task_is_active(task))
       task->reported = 1;
@@ -1530,6 +1543,7 @@ api_tasks(struct MHD_Connection *conn) {
       strbuf_append(&b, ",");
     }
     first = 0;
+    size_t start = b.len;
     strbuf_printf(&b, "{\"id\":%lu,\"op\":\"%s\",\"state\":\"%s\",",
                   task->id, task_op_name(task->op), task_state_name(task->state));
     if(task->resume_pending && !task->resume_action && !task->cancel_requested)
@@ -1555,6 +1569,13 @@ api_tasks(struct MHD_Connection *conn) {
                   task->transfer_started_at ? (long long)(now - task->transfer_started_at) : 0LL,
                   task->created_at ? (long long)(now - task->created_at) : 0LL,
                   (long long)task->updated_at);
+    if((task->state == TASK_FAILED || task->state == TASK_CANCELED) &&
+       task->op != TASK_UPLOAD && task->op != TASK_DOWNLOAD &&
+       task->op != TASK_PKG_INSTALL && task->id != tracked_id && b.len > start) {
+      free(last_result);
+      last_result = strdup(b.data + start);
+      last_id = task->id;
+    }
     if(!task_is_active(task) && task->op != TASK_DOWNLOAD) task->reported = 1;
   }
   strbuf_printf(&b, "],\"now\":%lld,\"completion\":", (long long)now);
@@ -1850,7 +1871,7 @@ api_delete(struct MHD_Connection *conn, const char *body, size_t body_size) {
 static enum MHD_Result
 api_rename(struct MHD_Connection *conn) {
   char *path = fs_path_value(query_value(conn, "path"));
-  char *name = fs_path_value(query_value(conn, "name"));
+  char *name = query_value(conn, "name");
   char parent[PATH_MAX];
   char target[PATH_MAX];
   int ret;
@@ -1878,7 +1899,7 @@ api_rename(struct MHD_Connection *conn) {
 static enum MHD_Result
 api_mkdir(struct MHD_Connection *conn) {
   char *path = fs_path_value(query_value(conn, "path"));
-  char *name = fs_path_value(query_value(conn, "name"));
+  char *name = query_value(conn, "name");
   char target[PATH_MAX];
   int ret;
 

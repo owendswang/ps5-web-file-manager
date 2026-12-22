@@ -82,18 +82,16 @@ static int copy_field(char *out, size_t size, const char *in, size_t len) {
 }
 
 static int decode_credential(char *value) {
-  char *out = value;
-  for(char *p = value; *p; p++) {
-    if(*p == '%') {
-      unsigned int byte;
-      if(!p[1] || !p[2] || !isxdigit((unsigned char)p[1]) ||
-         !isxdigit((unsigned char)p[2]) || sscanf(p + 1, "%2x", &byte) != 1 ||
-         !byte || byte < 32 || byte == 127) { errno = EINVAL; return -1; }
-      *out++ = (char)byte;
-      p += 2;
-    } else *out++ = *p;
+  /* SMB rejects incomplete escapes. curl otherwise preserves them literally. */
+  for(char *p = value; (p = strchr(p, '%')); p += 3) {
+    if(!isxdigit((unsigned char)p[1]) || !isxdigit((unsigned char)p[2])) {
+      errno = EINVAL;
+      return -1;
+    }
   }
-  *out = 0;
+  if(url_decode_inplace(value)) return -1;
+  for(const unsigned char *p = (unsigned char *)value; *p; p++)
+    if(*p < 32 || *p == 127) { errno = EINVAL; return -1; }
   return 0;
 }
 

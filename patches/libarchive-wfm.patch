@@ -1,0 +1,44 @@
+diff --git a/libarchive/CMakeLists.txt b/libarchive/CMakeLists.txt
+--- a/libarchive/CMakeLists.txt
++++ b/libarchive/CMakeLists.txt
+@@ -266,7 +266,16 @@
+-# archive_static is a static library
++# WFM writes uncompressed PAX streams through callbacks. No readers, disk
++# traversal, compression filters or other archive formats are needed.
++SET(libarchive_SOURCES
++  archive_acl.c archive_check_magic.c archive_entry.c
++  archive_entry_sparse.c archive_entry_xattr.c archive_options.c
++  archive_string.c archive_string_sprintf.c archive_util.c archive_virtual.c
++  archive_write.c archive_write_set_format.c archive_write_set_options.c
++  archive_write_set_format_pax.c archive_write_set_format_ustar.c
++)
+ ADD_LIBRARY(archive_static STATIC ${libarchive_SOURCES} ${include_HEADERS})
+ TARGET_INCLUDE_DIRECTORIES(archive_static PUBLIC .)
+ TARGET_LINK_LIBRARIES(archive_static ${ADDITIONAL_LIBS})
+ SET_TARGET_PROPERTIES(archive_static PROPERTIES COMPILE_DEFINITIONS
+   LIBARCHIVE_STATIC)
++TARGET_COMPILE_DEFINITIONS(archive_static PRIVATE WFM_BINARY_PATHS)
+ IF(WIN32 AND MSVC AND MSVC_USE_STATIC_CRT)
+diff --git a/libarchive/archive_string.c b/libarchive/archive_string.c
+--- a/libarchive/archive_string.c
++++ b/libarchive/archive_string.c
+@@ -1710,4 +1710,9 @@
+ get_sconv_object(struct archive *a, const char *fc, const char *tc, int flag)
+ {
++#ifdef WFM_BINARY_PATHS
++	/* The caller uses hdrcharset=BINARY exclusively. Report conversion
++	 * unavailable instead of linking converters and normalization tables. */
++	return (NULL);
++#endif
+ 	struct archive_string_conv *sc;
+ 	unsigned current_codepage;
+diff --git a/libarchive/archive_write.c b/libarchive/archive_write.c
+--- a/libarchive/archive_write.c
++++ b/libarchive/archive_write.c
+@@ -391,4 +391,5 @@
+ 	client = calloc(1, sizeof(*client));
+-	buffer = malloc(buffer_size);
++	/* Unblocked output must also work on systems where malloc(0) is NULL. */
++	buffer = malloc(buffer_size ? buffer_size : 1);
+ 	if (client == NULL || buffer == NULL) {
+ 		free(client);

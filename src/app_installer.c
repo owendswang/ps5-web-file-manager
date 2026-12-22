@@ -1,6 +1,7 @@
 #include "app_installer.h"
 
 #include <errno.h>
+#include <jansson.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -83,6 +84,7 @@ update_launcher_port(const char *path, unsigned short port) {
   char temp[512];
   char uri[64];
   char *value, *end;
+  json_t *root = NULL;
   int result = -1;
 
   if(stat(path, &st)) return -1;
@@ -96,13 +98,19 @@ update_launcher_port(const char *path, unsigned short port) {
   fclose(file);
   file = NULL;
   data[st.st_size] = 0;
+  root = json_loadb(data, (size_t)st.st_size, JSON_REJECT_DUPLICATES, NULL);
+  const char *link = json_string_value(json_object_get(root, "deeplinkUri"));
   errno = EINVAL;
+  if(!link || strncmp(link, "http://127.0.0.1:", 17)) goto done;
+  /* Locate the literal field only for byte-preserving replacement. Avoid
+   * rewriting an ambiguous nested key or reformatting other settings. */
   if(!(value = strstr(data, "\"deeplinkUri\""))) goto done;
   value += strlen("\"deeplinkUri\"");
+  if(strstr(value, "\"deeplinkUri\"")) goto done;
   while(isspace((unsigned char)*value)) value++;
   if(*value++ != ':') goto done;
   while(isspace((unsigned char)*value)) value++;
-  if(*value++ != '"' || strncmp(value, "http://127.0.0.1:", 17)) goto done;
+  if(*value++ != '"' || strncmp(value, link, 17)) goto done;
   value += 17;
   end = value;
   while(isdigit((unsigned char)*end)) end++;
@@ -129,6 +137,7 @@ update_launcher_port(const char *path, unsigned short port) {
   if(result) remove(temp);
   else result = 1;
 done:
+  json_decref(root);
   if(file) fclose(file);
   free(data);
   return result;

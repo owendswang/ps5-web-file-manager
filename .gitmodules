@@ -13,3 +13,9 @@
 [submodule "vendor/ntfs-3g"]
 	path = vendor/ntfs-3g
 	url = https://github.com/tuxera/ntfs-3g.git
+[submodule "vendor/libarchive"]
+	path = vendor/libarchive
+	url = https://github.com/libarchive/libarchive.git
+[submodule "vendor/jansson"]
+	path = vendor/jansson
+	url = https://github.com/akheron/jansson.git

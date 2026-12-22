@@ -25,13 +25,15 @@ typedef enum text_newline {
 } text_newline_t;
 
 static enum MHD_Result
-send_json_version(struct MHD_Connection *conn, unsigned long long version) {
-  char *data;
-
-  if(asprintf(&data, "{\"ok\":true,\"version\":\"%016llx\"}", version) < 0) {
+send_created_text(struct MHD_Connection *conn, const char *target) {
+  /* Use the same byte-preserving path representation as /api/list. */
+  strbuf_t b = {0};
+  if(strbuf_printf(&b, "{\"ok\":true,\"version\":\"%016llx\",\"path\":", hash_bytes("", 0)) ||
+     json_escape(&b, target) || strbuf_append(&b, "}")) {
+    free(b.data);
     return MHD_NO;
   }
-  return send_buffer(conn, MHD_HTTP_OK, data, "application/json");
+  return send_buffer(conn, MHD_HTTP_OK, b.data, "application/json");
 }
 
 static int
@@ -276,7 +278,8 @@ api_text(struct MHD_Connection *conn) {
 enum MHD_Result
 api_text_create(struct MHD_Connection *conn) {
   char *path = fs_path_value(query_value(conn, "path"));
-  char *name = fs_path_value(query_value(conn, "name"));
+  /* New names come directly from the UTF-8 prompt, unlike listed paths. */
+  char *name = query_value(conn, "name");
   char target[PATH_MAX];
   int fd = -1;
   int ret = -1;
@@ -309,10 +312,12 @@ api_text_create(struct MHD_Connection *conn) {
   }
   free(path); free(name);
   if(!ret) {
-    return send_json_version(conn,
-                             hash_bytes("", 0));
+    return send_created_text(conn, target);
   }
   errno = error;
+  if(error == ENAMETOOLONG)
+    return send_json_error_detail(conn, MHD_HTTP_BAD_REQUEST,
+                                  strerror(error), "path_too_long", NULL);
   return error == EEXIST ?
     send_json_error(conn, MHD_HTTP_CONFLICT, "file already exists") :
     send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, NULL);
