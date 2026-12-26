@@ -249,18 +249,12 @@ check_upload_manifest_space(const char *base, char *rels,
   char *size_text;
   char *rel_save;
   char *size_save;
-  unsigned long long available;
+  unsigned long long required = 0;
   size_t index = 0;
 
   if(!rels || !sizes) {
     return check_target_space(base, fallback_total, error, error_size,
                               code, code_size, arg, arg_size);
-  }
-  if(target_available_space(base, &available)) {
-    snprintf(error, error_size, "cannot read target free space");
-    snprintf(code, code_size, "space_check_failed");
-    snprintf(arg, arg_size, "%s", base);
-    return -1;
   }
   rel = strtok_r(rels, "\n", &rel_save);
   size_text = strtok_r(sizes, "\n", &size_save);
@@ -287,23 +281,19 @@ check_upload_manifest_space(const char *base, char *rels,
       size -= offset;
     }
     index++;
-    if(available < size) {
-      snprintf(error, error_size,
-               "not enough target space, required %llu bytes, available %llu bytes",
-               size, available);
-      snprintf(code, code_size, "no_space");
-      snprintf(arg, arg_size, "%llu,%llu", size, available);
-      errno = ENOSPC;
+    if(size > ULLONG_MAX - required) {
+      snprintf(error, error_size, "upload size overflow");
+      errno = EOVERFLOW;
       return -1;
     }
-
-    available -= size;
+    required += size;
 
     rel = strtok_r(NULL, "\n", &rel_save);
     size_text = strtok_r(NULL, "\n", &size_save);
   }
 
-  return 0;
+  return check_target_space(base, required, error, error_size,
+                            code, code_size, arg, arg_size);
 }
 
 enum MHD_Result

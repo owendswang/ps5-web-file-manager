@@ -204,14 +204,27 @@ function backendErrorText(code, arg, fallback) {
   if (!code) return fallback || t("backendError");
   const params = { path: arg ? displayPath(arg) : "", arg: arg || "" };
   if (code === "no_space") {
-    const parts = String(arg || "").split(",");
-    params.required = formatBytes(parts[0] || 0, false);
-    params.available = formatBytes(parts[1] || 0, false);
+    // A remote server may report a full disk without providing byte counts.
+    if (!/^\d+,\d+$/.test(params.arg)) return t("spaceUnavailable") + (arg ? "\n" + arg : "");
+    const parts = arg.split(",");
+    params.required = formatBytes(parts[0], true);
+    params.available = formatBytes(parts[1], true);
+    if (params.required === params.available) {
+      params.required = parts[0] + " B";
+      params.available = parts[1] + " B";
+    }
   }
   if (code.indexOf("ntfs_readonly") === 0 || code === "ntfs_unclean") {
     params.recovery = t("ntfsWriteRecovery");
   }
+  if (code === "archive_extract_failed" || code === "archive_protocol_error") {
+    params.arg = arg || fallback || t("backendError");
+  }
   const key = "err_" + code;
+  if ((code === "file_not_found" || code === "destination_must_be_directory") &&
+      (params.path[0] === "/" || isRemotePath(params.path))) {
+    return t(key) + "\n" + params.path;
+  }
   return L[key] ? t(key, params) : fallback || t("backendError");
 }
 
@@ -565,11 +578,16 @@ function clearClipboardAfterPaste() {
   renderClipboard();
 }
 
+function withDestination(message, path) {
+  return path ? message + "\n" + t("destinationPath", { path: displayPath(path) }) : message;
+}
+
 function taskFailureMessage(task) {
-  return t("taskFailed", {
-    label: opLabel(task.op),
-    error: backendErrorText(task.error_code, task.error_arg, task.error || task.current)
-  });
+  const code = task.error_code;
+  let error = backendErrorText(code, task.error_arg, task.error || task.current);
+  if (code === "no_space") error = withDestination(error, task.dst);
+  if (code === "pkg_install_failed" && task.src) error += "\n" + displayPath(task.src);
+  return t("taskFailed", { label: opLabel(task.op), error });
 }
 
 function handleTerminalTask(task) {
@@ -3317,13 +3335,14 @@ async function uploadFiles(files, relativeNames) {
     confirm(t("uploadOverwriteConfirm", { names: conflictText(conflicts) }));
   if (conflicts.length && !overwrite) return;
 
+  const target = cwd;
   let taskId = 0;
 
   try {
     setBusy(true);
-    taskRefreshPath = cwd;
+    taskRefreshPath = target;
     const manifest = {
-      path: cwd,
+      path: target,
       src: rels[0],
       total,
       count: list.length,
@@ -3356,7 +3375,7 @@ async function uploadFiles(files, relativeNames) {
     if (!taskId && err.name !== "AbortError") {
       const message = t("uploadFailed", { error: err.message });
       setStatus(message);
-      alert(message);
+      alert(err.code === "no_space" ? withDestination(message, target) : message);
     }
   } finally {
     uploadXhr = null;

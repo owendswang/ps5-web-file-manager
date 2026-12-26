@@ -132,7 +132,6 @@ int check_target_space(const char *target, unsigned long long required,
                        char *error, size_t error_size,
                        char *code, size_t code_size,
                        char *arg, size_t arg_size);
-int target_available_space(const char *target, unsigned long long *available);
 int count_task_path_bytes(file_task_t *task, const char *path,
                           const char *alias_probe, unsigned long long *total,
                           size_t *file_count, size_t *dir_count);

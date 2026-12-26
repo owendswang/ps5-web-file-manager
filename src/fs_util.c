@@ -130,7 +130,7 @@ target_statvfs(const char *target, struct statvfs *vfs) {
   return statvfs(parent, vfs);
 }
 
-int
+static int
 target_available_space(const char *target, unsigned long long *available) {
   struct statvfs vfs;
   unsigned long long block_size;
