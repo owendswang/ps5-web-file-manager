@@ -1011,20 +1011,19 @@ async function unlockRemote(item) {
   let password = readRemotePassword(item);
   const guest = /^(guest|anonymous)$/i.test(item.user || "Guest");
   if (password === null && !guest) password = askRemotePassword(item.path);
+  let data;
   try {
-    let data;
-    try {
-      data = await apiForm("/api/storage/connect", { address: item.path, password: password === null ? "" : password });
-    } catch (err) {
-      if (password !== null || (err.code !== "smb_password_required" && err.code !== "remote_password_required")) throw err;
-      password = askRemotePassword(item.path);
-      data = await apiForm("/api/storage/connect", { address: item.path, password: password });
-    }
-    saveRemotePassword(data, password === null ? "" : password);
+    data = await apiForm("/api/storage/connect", { address: item.path, password: password || "" });
   } catch (err) {
-    forgetRemotePassword(item.path);
-    throw err;
+    if (err.code !== "smb_password_required" && err.code !== "remote_password_required") throw err;
+    if (password !== null) {
+      forgetRemotePassword(item.path);
+      throw err;
+    }
+    password = askRemotePassword(item.path);
+    data = await apiForm("/api/storage/connect", { address: item.path, password });
   }
+  saveRemotePassword(data, password || "");
 }
 
 async function ensureRemotePaths(values) {

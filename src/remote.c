@@ -50,6 +50,7 @@ static struct curl_slist ftp_utf8 = {(char *)"*OPTS UTF8 ON",NULL};
 static struct curl_slist ftp_space = {(char *)"*SITE DF",NULL};
 static _Thread_local char last_error[CURL_ERROR_SIZE];
 static _Thread_local CURLcode last_curl_error;
+static _Thread_local int last_login_denied;
 
 int net_path(const char *p) {
   return p && (!strncmp(p,"ftp://",6) || !strncmp(p,"webdav://",9) ||
@@ -157,7 +158,7 @@ done:
 
 const char *net_error_detail(void) { return last_error; }
 const char *net_error_code(int error) {
-  if(error==EACCES)return "remote_password_required";
+  if(error==EACCES)return last_login_denied?"remote_password_required":"storage_path_denied";
   if(error==ENOENT)return "storage_path_not_found";
   if(error==ENOTDIR)return "storage_path_not_directory";
   if(error==ETIMEDOUT)return "remote_timeout";
@@ -181,12 +182,13 @@ static int perform(CURL *curl, int metadata) {
     }
   }
   last_curl_error=code;
+  /* A denied directory listing does not invalidate the saved login. */
+  last_login_denied=status==401 || code==CURLE_LOGIN_DENIED;
   char *scheme=NULL; curl_easy_getinfo(curl,CURLINFO_SCHEME,&scheme);
   /* libcurl validates FTP replies, including server-specific ABOR responses. */
   if(code==CURLE_OK && ((status>=200 && status<300) || (scheme && !strcmp(scheme,"ftp"))))return 0;
   int error=EIO;
-  if(status==401 || status==407 || code==CURLE_LOGIN_DENIED)error=EACCES;
-  else if(status==403 || status==550 || code==CURLE_REMOTE_ACCESS_DENIED)error=EACCES;
+  if(last_login_denied || status==407 || status==403 || status==550 || code==CURLE_REMOTE_ACCESS_DENIED)error=EACCES;
   else if(status==404 || status==410 || code==CURLE_REMOTE_FILE_NOT_FOUND || code==CURLE_FTP_COULDNT_RETR_FILE)error=ENOENT;
   else if((status>=300 && status<400) || status==405 || status==501 || code==CURLE_RANGE_ERROR || code==CURLE_BAD_DOWNLOAD_RESUME || code==CURLE_FTP_COULDNT_USE_REST)error=ENOTSUP;
   else if(status==409)error=ENOENT;
