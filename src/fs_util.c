@@ -180,7 +180,7 @@ static void
 set_error_detail(char *error, size_t error_size, char *code, size_t code_size,
                  char *arg, size_t arg_size, const char *error_code,
                  const char *message, const char *path) {
-  snprintf(error, error_size, "%s: %s", message, path);
+  snprintf(error, error_size, "%s", message);
   snprintf(code, code_size, "%s", error_code);
   snprintf(arg, arg_size, "%s", path);
 }

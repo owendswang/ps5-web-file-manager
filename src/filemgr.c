@@ -950,16 +950,18 @@ resolve_destination(const char *src, const char *dst, char *out, size_t size) {
 
 static int
 validate_task_target(const char *src, const char *target, int overwrite,
-                     char *error, size_t error_size) {
+                     char *error, size_t error_size, const char **problem_path) {
   struct stat src_st;
   struct stat target_st;
 
+  *problem_path = target;
   if(!strcmp(src, target)) {
     snprintf(error, error_size, "source and destination are the same");
     errno = EINVAL;
     return -1;
   }
   if(lstat(src, &src_st)) {
+    *problem_path = src;
     snprintf(error, error_size, "source not found");
     return -1;
   }
@@ -1084,13 +1086,13 @@ request_target_path(const char *src, const char *dst, size_t src_count,
   return resolve_destination(src, dst, out, size);
 }
 
-static enum MHD_Result
+enum MHD_Result
 task_request_error(struct MHD_Connection *conn, file_task_t *task,
-                   char **srcs, size_t src_count,
-                   unsigned int status, const char *msg) {
-  free_paths(srcs, src_count);
-  free(task);
-  return send_json_error(conn, status, msg);
+                   unsigned int status, const char *msg, const char *path) {
+  /* The failing path may belong to the task's source list. */
+  enum MHD_Result result = send_json_error_detail(conn, status, msg, NULL, path);
+  free_task(task);
+  return result;
 }
 
 typedef struct extract_progress_context {
@@ -1435,28 +1437,27 @@ create_task_response(struct MHD_Connection *conn, task_op_t op,
     free_paths(srcs, src_count);
     return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
   }
+  task->srcs = srcs;
+  task->src_count = src_count;
   if(!src_count) {
-    return task_request_error(conn, task, srcs, src_count,
-                              MHD_HTTP_BAD_REQUEST, "no source paths");
+    return task_request_error(conn, task, MHD_HTTP_BAD_REQUEST, "no source paths", NULL);
   }
   if(dst && src_count > 1) {
     if(stat(dst, &st) || !S_ISDIR(st.st_mode)) {
-      return task_request_error(conn, task, srcs, src_count,
-                                MHD_HTTP_BAD_REQUEST,
-                                "destination must be a directory for multiple items");
+      return task_request_error(conn, task, MHD_HTTP_BAD_REQUEST,
+                                "destination must be a directory for multiple items", dst);
     }
   }
   if(dst) {
     for(i = 0; i < src_count; i++) {
       char target[PATH_MAX];
       char error[128] = {0};
+      const char *problem_path;
       if(request_target_path(srcs[i], dst, src_count, target, sizeof(target))) {
-        return task_request_error(conn, task, srcs, src_count,
-                                  MHD_HTTP_BAD_REQUEST, NULL);
+        return task_request_error(conn, task, MHD_HTTP_BAD_REQUEST, NULL, dst);
       }
-      if(validate_task_target(srcs[i], target, overwrite, error, sizeof(error))) {
-        return task_request_error(conn, task, srcs, src_count,
-                                  MHD_HTTP_CONFLICT, error[0] ? error : NULL);
+      if(validate_task_target(srcs[i], target, overwrite, error, sizeof(error), &problem_path)) {
+        return task_request_error(conn, task, MHD_HTTP_CONFLICT, error, problem_path);
       }
     }
   }
@@ -1465,16 +1466,13 @@ create_task_response(struct MHD_Connection *conn, task_op_t op,
   task->state = TASK_QUEUED;
   task->chmod_mode = chmod_mode;
   task->recursive = recursive;
-  task->srcs = srcs;
-  task->src_count = src_count;
   snprintf(task->src, sizeof(task->src), "%s%s",
            srcs[0], src_count > 1 ? " ..." : "");
   if(dst) {
     if(src_count == 1) {
       char target[PATH_MAX];
       if(request_target_path(srcs[0], dst, src_count, target, sizeof(target))) {
-        return task_request_error(conn, task, srcs, src_count,
-                                  MHD_HTTP_BAD_REQUEST, NULL);
+        return task_request_error(conn, task, MHD_HTTP_BAD_REQUEST, NULL, dst);
       }
       snprintf(task->dst, sizeof(task->dst), "%s", target);
     } else {
@@ -1488,8 +1486,7 @@ create_task_response(struct MHD_Connection *conn, task_op_t op,
   remove_finished_tasks_locked();
   if(has_active_task_locked()) {
     pthread_mutex_unlock(&g_tasks_lock);
-    return task_request_error(conn, task, srcs, src_count,
-                              MHD_HTTP_CONFLICT, "another task is running");
+    return task_request_error(conn, task, MHD_HTTP_CONFLICT, "another task is running", NULL);
   }
   task->id = g_next_task_id++;
   task->next = g_tasks;
@@ -2368,8 +2365,10 @@ api_install_pkg(struct MHD_Connection *conn, const char *body,
       return ret;
     }
     if(stat(paths[i], &st) || !S_ISREG(st.st_mode)) {
+      enum MHD_Result ret = send_json_error_detail(
+        conn, MHD_HTTP_NOT_FOUND, "file not found", "file_not_found", paths[i]);
       free(paths_raw); free_paths(paths, count); free(ids);
-      return send_json_error(conn, MHD_HTTP_NOT_FOUND, "file not found");
+      return ret;
     }
   }
 

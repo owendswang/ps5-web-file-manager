@@ -200,9 +200,34 @@ function t(key, params) {
     Object.prototype.hasOwnProperty.call(params, name) ? params[name] : token);
 }
 
-function backendErrorText(code, arg, fallback) {
+function errorPath(path) {
+  // Ignore task phase names and multi-selection lists. Never show URL credentials.
+  if (typeof path !== "string" || /[\r\n]/.test(path)) return "";
+  if (path[0] === "/") return displayPath(path);
+  if (!isRemotePath(path)) return "";
+  return displayPath(path.replace(/^(\w+:\/\/)[^/]*@/, "$1"));
+}
+
+function errorItem(path, count) {
+  if (count > 1) return t("countItems", { count });
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const chars = Array.from(name);
+  return chars.length > 8 ? chars.slice(0, 3).join("") + "…" + chars.slice(-4).join("") : name;
+}
+
+function withErrorPath(message, path, count, source) {
+  const shown = errorPath(path);
+  if (!shown) return message;
+  const item = errorItem(source || shown, count);
+  if (item) message = message.replace(/^[^\n]+/, line =>
+    t("itemError", { error: line.replace(/[。.]$/, ""), item }));
+  return message + "\n" + shown;
+}
+
+function backendErrorText(code, arg, fallback, path, count) {
   if (!code) return fallback || t("backendError");
-  const params = { path: arg ? displayPath(arg) : "", arg: arg || "" };
+  let reported = errorPath(arg);
+  const params = { arg: arg || "" };
   if (code === "no_space") {
     // A remote server may report a full disk without providing byte counts.
     if (!/^\d+,\d+$/.test(params.arg)) return t("spaceUnavailable") + (arg ? "\n" + arg : "");
@@ -221,11 +246,36 @@ function backendErrorText(code, arg, fallback) {
     params.arg = arg || fallback || t("backendError");
   }
   const key = "err_" + code;
-  if ((code === "file_not_found" || code === "destination_must_be_directory") &&
-      (params.path[0] === "/" || isRemotePath(params.path))) {
-    return t(key) + "\n" + params.path;
+  if (L[key] && L[key].indexOf("{item}") >= 0) {
+    // Writable checks append stat details to the path in error_arg.
+    const stat = /^target_.*_not_writable$/.test(code) && / \(mode=[0-7]{4}, uid=\d+, gid=\d+\)$/.exec(reported);
+    if (stat) reported = reported.slice(0, stat.index);
+    const shown = reported || errorPath(path);
+    const volume = code === "archive_missing_volume" && !reported && arg;
+    params.item = errorItem(volume ? displayPath(arg) : shown, count) || t("file");
+    const message = t(key, params) + (stat ? stat[0] : "");
+    return shown ? message + "\n" + shown : message;
   }
-  return L[key] ? t(key, params) : fallback || t("backendError");
+  // With a failing path in error_arg, the cause is in the original error.
+  if (code === "system_error" && (reported || errorPath(path))) {
+    const cause = fallback || (!reported && arg) || t("backendError");
+    return withErrorPath(cause, reported ? arg : path, count);
+  }
+  const message = L[key] ? t(key, params) : fallback || t("backendError");
+  switch (code) {
+    case "file_not_found": case "invalid_path": case "target_path_too_long":
+    case "destination_must_be_directory": case "source_destination_same":
+    case "destination_inside_source": case "pkg_type_invalid":
+      return withErrorPath(message, reported ? arg : path, count);
+    case "path_too_long":
+    case "smb_share_not_found": case "smb_connection_not_found":
+    case "storage_path_not_found": case "storage_path_not_directory":
+    case "storage_path_denied": case "storage_path_too_long": case "storage_path_loop":
+    case "storage_path_unavailable": case "archive_bad_password": case "archive_io_error":
+    case "archive_extract_failed": case "archive_unsafe_path": case "archive_unsupported_format":
+      return withErrorPath(message, path, count);
+  }
+  return code.indexOf("ntfs_") === 0 ? withErrorPath(message, reported ? arg : path, count) : message;
 }
 
 function updateNameFilterButton() {
@@ -299,13 +349,14 @@ function hideContentLoading() {
 async function request(path, params, options) {
   const qs = new URLSearchParams(params || {});
   const fetchOptions = Object.assign({ method: "POST" }, options || {});
+  let fields = params;
   if (path.indexOf("/api/smb/") !== 0 && path.indexOf("/api/storage/") !== 0 && path !== "/api/space") {
     await ensureRemotePaths(params);
     if (fetchOptions.body && fetchOptions.headers &&
         fetchOptions.headers["Content-Type"] === "application/x-www-form-urlencoded") {
-      const values = {};
-      new URLSearchParams(fetchOptions.body).forEach((value, key) => { values[key] = value; });
-      await ensureRemotePaths(values);
+      fields = {};
+      new URLSearchParams(fetchOptions.body).forEach((value, key) => { fields[key] = value; });
+      await ensureRemotePaths(fields);
     }
   }
   const response = await fetch(path + (qs.toString() ? "?" + qs.toString() : ""), fetchOptions).catch(error => {
@@ -314,7 +365,13 @@ async function request(path, params, options) {
   });
   if (!response.ok) {
     const data = await response.json();
-    const error = new Error(backendErrorText(data.error_code, data.error_arg, data.error));
+    let target = fields && (fields.path || fields.destination || fields.dst || fields.paths);
+    if (path === "/api/storage/connect") target = new URLSearchParams(fetchOptions.body).get("address");
+    if (fields && target && fields.name) {
+      target = pathJoin(path === "/api/rename" ? parentPath(target) : target, fields.name);
+    }
+    const count = fields && (fields.count || (fields.paths && fields.paths.split("\n").length));
+    const error = new Error(backendErrorText(data.error_code, data.error_arg, data.error, target, count));
     error.code = data.error_code;
     error.detail = data.error_arg;
     // Recheck browser credentials on the next operation after a backend restart/error.
@@ -578,15 +635,18 @@ function clearClipboardAfterPaste() {
   renderClipboard();
 }
 
-function withDestination(message, path) {
-  return path ? message + "\n" + t("destinationPath", { path: displayPath(path) }) : message;
-}
-
 function taskFailureMessage(task) {
   const code = task.error_code;
-  let error = backendErrorText(code, task.error_arg, task.error || task.current);
-  if (code === "no_space") error = withDestination(error, task.dst);
-  if (code === "pkg_install_failed" && task.src) error += "\n" + displayPath(task.src);
+  const current = task.src_count > 1 && task.current === task.src ? "" : task.current;
+  let error = backendErrorText(code, task.error_arg, task.error || task.current, current, task.src_count);
+  if (code === "no_space" || code === "archive_no_space") {
+    error = withErrorPath(error, task.dst, task.src_count, errorPath(task.src));
+  }
+  if (code === "pkg_install_failed") error = withErrorPath(error, task.src);
+  if ((!code || code === "upload_failed") && task.error && task.error !== "client disconnected" &&
+      task.error !== "pthread_create failed") {
+    error = withErrorPath(error, current, task.src_count);
+  }
   return t("taskFailed", { label: opLabel(task.op), error });
 }
 
@@ -1127,8 +1187,8 @@ function renderSmbConnections() {
   updateButtons();
 }
 
-function showStorageError(key, error) {
-  const reason = backendErrorText(error.code, isPlayStationBrowser() ? "" : error.detail, error.message)
+function showStorageError(key, error, path) {
+  const reason = backendErrorText(error.code, isPlayStationBrowser() ? "" : error.detail, error.message, path)
     .replace(/[:：]\s*$/, "");
   alert(t(key, { error: reason }));
 }
@@ -1172,7 +1232,7 @@ async function removeSmbConnection(path) {
     }
     await refreshSpaces();
   } catch (err) {
-    showStorageError("smbRemoveFailed", err);
+    showStorageError("smbRemoveFailed", err, path);
   } finally {
     localActionBusy = false;
     setModalBackgroundLocked(!smbManagerOverlayEl.hidden);
@@ -1240,7 +1300,7 @@ async function actionFavorite(item) {
     const data = await saveStoragePath(address, password);
     savedPath = data.path;
   } catch (err) {
-    if (err.code !== "smb_password_canceled") showStorageError("storageAddFailed", err);
+    if (err.code !== "smb_password_canceled") showStorageError("storageAddFailed", err, item.path);
     return;
   } finally {
     localActionBusy = false;
@@ -1262,9 +1322,9 @@ async function addSmbConnection() {
       // Do not resubmit the same failed input when the native dialog closes.
       if (!input || /^smb:\/\/$/i.test(input) || input === previousInput.trim()) return;
       previousInput = address;
+      let clean = input;
       try {
         const authority = /^(?:smb|ftp|webdav|dav|http):\/\/([^/]+)(?:\/|$)/.exec(input);
-        let clean = input;
         let password = "";
         if (authority && authority[1].indexOf("@") >= 0) {
           const at = authority[1].lastIndexOf("@");
@@ -1294,7 +1354,7 @@ async function addSmbConnection() {
       } catch (err) {
         if (err.code === "smb_password_canceled") return;
         if (err instanceof URIError) err.code = "storage_path_invalid";
-        showStorageError(isSmbPath(input) ? "smbConnectFailed" : "storageAddFailed", err);
+        showStorageError(isSmbPath(input) ? "smbConnectFailed" : "storageAddFailed", err, clean);
       }
     }
   } finally {
@@ -2739,7 +2799,7 @@ function pathsTouchClipboard(paths) {
 
 function validatePasteTarget() {
   const byName = new Map(entries.map(item => [item.name, item]));
-  const sameTargets = [];
+  let sameTarget = "";
   const sameFiles = [];
   const sameDirs = [];
 
@@ -2747,12 +2807,13 @@ function validatePasteTarget() {
     const targetPath = pathJoin(cwd, item.name);
     const existing = byName.get(item.name);
     if (item.path === targetPath) {
-      sameTargets.push(item.name);
+      if (!sameTarget) sameTarget = targetPath;
       continue;
     }
     if (item.type === "d" && pathIsSameOrChild(item.path, targetPath)) {
       return {
         ok: false,
+        path: targetPath,
         message: t("err_destination_inside_source")
       };
     }
@@ -2761,9 +2822,9 @@ function validatePasteTarget() {
     if ((item.type === "d") !== (existing.type === "d")) {
       return {
         ok: false,
+        path: targetPath,
         message: t("removeConflictFirst", {
           existingType: itemTypeLabel(existing),
-          name: item.name,
           label: clipboard.op === "move" ? t("move") : t("copy"),
           sourceType: itemTypeLabel(item)
         })
@@ -2772,13 +2833,11 @@ function validatePasteTarget() {
     if (item.type === "d") sameDirs.push(item.name);
     else sameFiles.push(item.name);
   }
-  if (sameTargets.length) {
+  if (sameTarget) {
     return {
       ok: false,
-      message: t("sameSourceTarget", {
-        label: clipboard.op === "move" ? t("move") : t("copy"),
-        name: conflictText(sameTargets)
-      })
+      path: clipboard.items.length === 1 ? sameTarget : cwd,
+      message: t("sameSourceTarget", { label: clipboard.op === "move" ? t("move") : t("copy") })
     };
   }
 
@@ -2876,7 +2935,7 @@ async function actionPaste() {
   const label = clipboard.op === "move" ? t("move") : t("copy");
   const check = validatePasteTarget();
   if (!check.ok) {
-    alert(check.message);
+    alert(withErrorPath(check.message, check.path, clipboard.items.length));
     setStatus(check.message);
     return;
   }
@@ -3372,9 +3431,10 @@ async function uploadFiles(files, relativeNames) {
     }
     await pollTasks();
     if (!taskId && err.name !== "AbortError") {
-      const message = t("uploadFailed", { error: err.message });
+      const error = err.code === "no_space" ? withErrorPath(err.message, target, list.length, rels[0]) : err.message;
+      const message = t("uploadFailed", { error });
       setStatus(message);
-      alert(err.code === "no_space" ? withDestination(message, target) : message);
+      alert(message);
     }
   } finally {
     uploadXhr = null;

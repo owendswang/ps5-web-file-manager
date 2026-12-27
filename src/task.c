@@ -206,7 +206,7 @@ task_update(file_task_t *task, task_state_t state, const char *current,
 
   pthread_mutex_lock(&g_tasks_lock);
   task->state = state;
-  if(current) {
+  if(current && current != task->current) {
     snprintf(task->current, sizeof(task->current), "%s", current);
   }
   if(add_done) {

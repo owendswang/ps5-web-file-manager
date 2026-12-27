@@ -50,15 +50,6 @@ typedef struct tar_stream {
   int error;
 } tar_stream_t;
 
-static enum MHD_Result
-download_task_request_error(struct MHD_Connection *conn, file_task_t *task,
-                            char **paths, size_t count, unsigned int status,
-                            const char *msg) {
-  free_paths(paths, count);
-  free_task(task);
-  return send_json_error(conn, status, msg);
-}
-
 /* MHD pulls bytes, libarchive pushes them. Queue only headers and padding.
  * Unfiltered file data already occupies MHD's output buffer. */
 static la_ssize_t
@@ -461,28 +452,26 @@ create_download_task_response(struct MHD_Connection *conn, char **paths,
     free_paths(paths, count);
     return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
   }
+  task->srcs = paths;
+  task->src_count = count;
   if(!count) {
-    return download_task_request_error(conn, task, paths, count,
-                                       MHD_HTTP_BAD_REQUEST, "no source paths");
+    return task_request_error(conn, task, MHD_HTTP_BAD_REQUEST, "no source paths", NULL);
   }
   for(i = 0; i < count; i++) {
     if(lstat(paths[i], &st)) {
-      return download_task_request_error(conn, task, paths, count,
-                                         MHD_HTTP_NOT_FOUND, "file not found");
+      return task_request_error(conn, task, MHD_HTTP_NOT_FOUND, "file not found", paths[i]);
     }
     if(!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
-      return download_task_request_error(conn, task, paths, count,
-                                         MHD_HTTP_BAD_REQUEST, "invalid path");
+      return task_request_error(conn, task, MHD_HTTP_BAD_REQUEST, "invalid path", paths[i]);
     }
   }
   char version[120] = "";
   if(count == 1 && S_ISREG(st.st_mode)) {
     if(strlen(paths[0]) >= sizeof(task->src))
-      return download_task_request_error(conn, task, paths, count, MHD_HTTP_BAD_REQUEST, "invalid path");
+      return task_request_error(conn, task, MHD_HTTP_BAD_REQUEST, "invalid path", paths[0]);
     task->file_count = 1;
     if(st.st_mtime) download_version(version, sizeof(version), &st);
   }
-  task->srcs = paths;
   if(register_download(task, paths[0], count, TASK_QUEUED)) {
     free_task(task);
     return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");

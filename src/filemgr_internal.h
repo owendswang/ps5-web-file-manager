@@ -109,6 +109,8 @@ enum MHD_Result send_json_error(struct MHD_Connection *conn,
 enum MHD_Result send_json_error_detail(struct MHD_Connection *conn,
                                        unsigned int status, const char *msg,
                                        const char *code, const char *arg);
+enum MHD_Result task_request_error(struct MHD_Connection *conn, file_task_t *task,
+                                   unsigned int status, const char *msg, const char *path);
 enum MHD_Result send_buffer(struct MHD_Connection *conn, unsigned int status,
                             char *data, const char *mime);
 

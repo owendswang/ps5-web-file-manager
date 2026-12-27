@@ -200,9 +200,9 @@ finish_upload_context_error(upload_context_t *ctx) {
   if(!ctx->error) ctx->error = EIO;
   if(!ctx->error_code) ctx->error_code = usbntfs_error();
   if(!ctx->error_message[0]) {
-    snprintf(ctx->error_message, sizeof(ctx->error_message), "%s failed%s%s: %s",
-             ctx->stage ? ctx->stage : "upload", ctx->target[0] ? " for " : "",
-             ctx->target, strerror(ctx->error));
+    /* Keep the cause intact in the short error field. The path is in error_arg. */
+    snprintf(ctx->error_message, sizeof(ctx->error_message), "%s failed: %s",
+             ctx->stage ? ctx->stage : "upload", strerror(ctx->error));
   }
   /* Keep the task slot until the writer and temporary file are both gone. */
   upload_writer_stop(ctx, 0);
