@@ -28,6 +28,7 @@
 #include <ntfs-3g/inode.h>
 #include <ntfs-3g/logging.h>
 #include <ntfs-3g/logfile.h>
+#include <ntfs-3g/misc.h>
 #include <ntfs-3g/ntfstime.h>
 #include <ntfs-3g/unistr.h>
 #include <ntfs-3g/volume.h>
@@ -729,7 +730,7 @@ static int fill_directory(void *context,const ntfschar *name,int len,int kind,s6
   if(dir->count==dir->capacity) {
     size_t capacity=dir->capacity?dir->capacity*2:32;
     char **names=realloc(dir->names,capacity*sizeof(*names));
-    if(!names) { free(utf8); return -1; }
+    if(!names) { ntfs_free(utf8); return -1; }
     dir->names=names; dir->capacity=capacity;
   }
   dir->names[dir->count++]=utf8;
@@ -764,7 +765,7 @@ const char *usbntfs_readdir_name(usbntfs_dir_t *dir) {
   return dir->names[dir->index++];
 }
 int usbntfs_closedir(usbntfs_dir_t *dir) {
-  for(size_t i=0;i<dir->count;i++)free(dir->names[i]);
+  for(size_t i=0;i<dir->count;i++)ntfs_free(dir->names[i]);
   free(dir->names); free(dir); return 0;
 }
 
@@ -794,7 +795,7 @@ static int check_new_name(ntfs_inode *parent,const ntfschar *name,int len,const 
     int old_len=ntfs_mbstoucs(old_name,&old);
     int same=old_len>0 && ntfs_names_are_equal(old,old_len,name,len,IGNORE_CASE,
                                                 vol->upcase,vol->upcase_len);
-    free(old);
+    ntfs_free(old);
     if(same)return 0;
     if(old_len<0)return -1;
   }
@@ -814,7 +815,7 @@ static ntfs_inode *create_inode(usb_volume_t *v,const char *rel,int directory) {
     }
     errno=error;
   }
-  free(name); return ni;
+  ntfs_free(name); return ni;
 }
 static int inode_busy(usb_volume_t *volume,uint64_t inode);
 int usbntfs_open(const char *path,int flags) {
@@ -965,10 +966,10 @@ static int remove_inode(usb_volume_t *v,const char *rel,int directory) {
   ntfschar *name=NULL; int len;
   ntfs_inode *parent=parent_inode(v,rel,&name,&len);
   if(!parent) {
-    int error=errno; ntfs_inode_close_final(ni); free(name); errno=error; return -1;
+    int error=errno; ntfs_inode_close_final(ni); ntfs_free(name); errno=error; return -1;
   }
   int result=ntfs_delete(v->volume,rel,ni,parent,name,(u8)len);
-  free(name); return result;
+  ntfs_free(name); return result;
 }
 int usbntfs_remove(const char *path,int directory) {
   pthread_mutex_lock(&lock);
@@ -991,7 +992,7 @@ static int link_inode(usb_volume_t *v,const char *source,const char *target,int 
   int error=errno;
   if(parent && ntfs_inode_close_final(parent) && !result) { result=-1; error=errno; }
   if(ntfs_inode_close_final(ni) && !result) { result=-1; error=errno; }
-  free(name); errno=error; return result;
+  ntfs_free(name); errno=error; return result;
 }
 int usbntfs_rename(const char *source,const char *target) {
   pthread_mutex_lock(&lock);
