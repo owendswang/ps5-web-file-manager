@@ -1,4 +1,5 @@
 #include <curl/curl.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -44,9 +45,14 @@ port_available(unsigned short port) {
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(port);
 
-  ret = !bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+  ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+  if(ret < 0 && errno != EADDRINUSE) {
+    perror("bind");
+    close(fd);
+    return -1;
+  }
   close(fd);
-  return ret;
+  return ret == 0;
 }
 
 static unsigned short
@@ -62,6 +68,7 @@ find_available_port(unsigned short start) {
       return (unsigned short)port;
     }
   }
+  fprintf(stderr, "no available port from %u\n", start);
   return 0;
 }
 
@@ -151,7 +158,6 @@ main(int argc, char **argv) {
   while(1) {
     port = find_available_port(DEFAULT_PORT);
     if(!port) {
-      fprintf(stderr, "no available port from %u\n", DEFAULT_PORT);
       sleep(3);
       continue;
     }
