@@ -102,6 +102,7 @@ const installPkgBtn = document.getElementById("installPkgBtn");
 const extractBtn = document.getElementById("extractBtn");
 const clearClipboardBtn = document.getElementById("clearClipboardBtn");
 const downloadBtn = document.getElementById("downloadBtn");
+const refreshBtn = document.getElementById("refreshBtn");
 const uploadMenuEl = document.getElementById("uploadMenu");
 const uploadBtn = document.getElementById("uploadBtn");
 const uploadMenuBtn = document.getElementById("uploadMenuBtn");
@@ -2215,7 +2216,7 @@ function updateButtons() {
   setActionAvailability(document.getElementById("renameBtn"), locked, items.length !== 1);
   setActionAvailability(document.getElementById("deleteBtn"), locked, items.length === 0);
   setActionAvailability(downloadBtn, locked, items.length === 0);
-  document.getElementById("refreshBtn").disabled = locked;
+  refreshBtn.disabled = locked;
   uploadBtn.disabled = locked;
   uploadMenuBtn.disabled = locked;
   uploadFolderBtn.disabled = locked;
@@ -3596,7 +3597,7 @@ function actionExit() {
   });
 }
 
-document.getElementById("refreshBtn").addEventListener("click", () => load(cwd, false, false, false, undefined, true));
+refreshBtn.addEventListener("click", () => load(cwd, false, false, false, undefined, true));
 document.getElementById("mkdirBtn").addEventListener("click", () => {
   if (busy || loadingPath) return;
   const path = cwd;
@@ -3779,6 +3780,13 @@ document.addEventListener("mousedown", () => {
   document.body.classList.remove("keyboard-navigation");
 }, true);
 document.addEventListener("keydown", event => {
+  // PS5 WebView maps Triangle to F1.
+  if ((event.key === "F1" || event.keyCode === 112) && event.cancelable &&
+      /PlayStation\s*5\b/i.test(navigator.userAgent)) {
+    event.preventDefault();
+    if (!event.repeat && initLoadingEl.hidden) refreshBtn.click();
+    return;
+  }
   if (event.key === "Tab" || event.keyCode === 9 ||
       (event.keyCode >= 37 && event.keyCode <= 40)) {
     document.body.classList.add("keyboard-navigation");
