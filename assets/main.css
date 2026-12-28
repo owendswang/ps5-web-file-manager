@@ -67,7 +67,7 @@ body {
 .top-left {
   flex: 1 1 0;
   min-width: 0;
-  margin-top: 15px;
+  margin-top: 13px;
 }
 
 .top-right {
@@ -180,6 +180,22 @@ body {
   overflow: hidden;
   pointer-events: none;
   text-align: left;
+}
+
+@media (min-width: 816px) {
+  .ps5-browser .top-left {
+    margin-top: 11px;
+  }
+
+  .ps5-browser .space-add,
+  .ps5-browser .space-value {
+    line-height: 24px;
+    padding-bottom: 2px;
+  }
+
+  .ps5-browser .space-add::before {
+    margin-top: 2px;
+  }
 }
 
 .space-select:hover:not(:disabled) + .space-value,
@@ -392,6 +408,39 @@ button,
   align-items: center;
   justify-content: center;
   cursor: pointer;
+}
+
+@media (max-width: 1600px) {
+  .ps5-keys .toolbar button {
+    padding: 0 14px;
+  }
+
+  .ps5-keys:lang(en) .toolbar button {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+}
+
+.ps5-keys .toolbar button {
+  line-height: 1;
+  padding-bottom: 2px;
+}
+
+.toolbar .key-guide {
+  /* Center the native 26px icon while lifting the 20px text line by 1px. */
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  margin: -2px 5px -4px 0;
+  pointer-events: none;
+}
+
+.square-hint .select-hit {
+  background: url("/icon-key-square.png") center no-repeat;
+}
+
+.square-hint .select-hit input {
+  opacity: 0;
 }
 
 button:focus,
@@ -1739,6 +1788,7 @@ input[type="checkbox"] {
 @media (max-width: 815px) {
   .top-left {
     flex: 0 0 100%;
+    margin-top: 15px;
     padding: 0 40px 0 0;
   }
 

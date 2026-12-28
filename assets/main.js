@@ -15,6 +15,10 @@ let taskRefreshPath = "/";
 let hoverPaused = false;
 let hoverResumeTimer = 0;
 let hoveredRow = null;
+let squareHeld = false;
+let l1Held = false;
+// null stops selection without accepting another keydown until Square is released.
+let squareChecked = null;
 let loadingPath = null;
 let directoryLoadingTimer = 0;
 let taskOverlayTimer = 0;
@@ -101,7 +105,6 @@ const pasteTargetTextEl = document.getElementById("pasteTargetText");
 const installPkgBtn = document.getElementById("installPkgBtn");
 const extractBtn = document.getElementById("extractBtn");
 const clearClipboardBtn = document.getElementById("clearClipboardBtn");
-const downloadBtn = document.getElementById("downloadBtn");
 const refreshBtn = document.getElementById("refreshBtn");
 const uploadMenuEl = document.getElementById("uploadMenu");
 const uploadBtn = document.getElementById("uploadBtn");
@@ -289,6 +292,13 @@ function updateNameFilterButton() {
   nameFilterBtn.setAttribute("aria-label", label);
 }
 
+function createIcon(name) {
+  const icon = document.createElement("img");
+  icon.alt = "";
+  icon.src = "/icon-" + name + ".png";
+  return icon;
+}
+
 function applyStaticText() {
   document.title = t("appTitle");
   for (const el of document.querySelectorAll("[data-i18n]")) {
@@ -302,6 +312,14 @@ function applyStaticText() {
   settingsBtn.title = t("settings");
   settingsBtn.setAttribute("aria-label", settingsBtn.title);
   document.documentElement.classList.toggle("ps5-browser", isPlayStationBrowser());
+  if (ps5Shortcuts) {
+    document.documentElement.classList.add("ps5-keys");
+    for (const { button, key } of Object.values(ps5Shortcuts)) {
+      const icon = createIcon("key-" + key);
+      icon.className = "key-guide";
+      button.insertBefore(icon, button.firstChild);
+    }
+  }
   fullscreenBtn.hidden = !isPlayStationBrowser();
   updateFullscreenButton();
   parentBtn.title = t("parent");
@@ -2337,9 +2355,21 @@ function singleSelected() {
   return items.length === 1 ? items[0] : null;
 }
 
-function updateButtons() {
+function updateSelectionButtons(locked = backgroundInteractionLocked()) {
   const items = selectedEntries();
+  for (const op in fileButtons) {
+    setActionAvailability(fileButtons[op], locked, op === "rename" ? items.length !== 1 : items.length === 0);
+  }
+  const visibleCount = visibleEntries().length;
+  selectAllEl.checked = visibleCount > 0 && items.length === visibleCount;
+  selectAllEl.indeterminate = items.length > 0 && items.length < visibleCount;
+  renderInstallPkgButton(items, locked);
+  renderExtractButton(items, locked);
+}
+
+function updateButtons() {
   const locked = backgroundInteractionLocked();
+  if (locked) squareChecked = null;
   const shell = document.querySelector(".shell");
   shell.classList.toggle("interaction-locked", locked);
   shell.classList.toggle("quiet-loading", Boolean(loadingPath && contentLoadingEl.hidden && !busy && !modalBackgroundLocked));
@@ -2351,11 +2381,6 @@ function updateButtons() {
   for (const select of spaceInfoEl.querySelectorAll(".space-select")) {
     select.disabled = navigationLocked;
   }
-  setActionAvailability(document.getElementById("copyBtn"), locked, items.length === 0);
-  setActionAvailability(document.getElementById("moveBtn"), locked, items.length === 0);
-  setActionAvailability(document.getElementById("renameBtn"), locked, items.length !== 1);
-  setActionAvailability(document.getElementById("deleteBtn"), locked, items.length === 0);
-  setActionAvailability(downloadBtn, locked, items.length === 0);
   refreshBtn.disabled = locked;
   uploadBtn.disabled = locked;
   uploadMenuBtn.disabled = locked;
@@ -2376,11 +2401,7 @@ function updateButtons() {
   exitBtn.disabled = locked;
   settingsBtn.disabled = locked || !settings;
   fullscreenBtn.disabled = locked;
-  const visibleCount = visibleEntries().length;
-  selectAllEl.checked = visibleCount > 0 && items.length === visibleCount;
-  selectAllEl.indeterminate = items.length > 0 && items.length < visibleCount;
-  renderInstallPkgButton(items, locked);
-  renderExtractButton(items, locked);
+  updateSelectionButtons(locked);
   renderClipboard();
 }
 
@@ -2393,6 +2414,22 @@ function updateSortHeaders() {
     th.setAttribute("aria-sort", key === sortKey && sortDir !== "none" ?
       (sortDir === "asc" ? "ascending" : "descending") : "none");
     if (key === sortKey && sortDir !== "none") th.classList.add(sortDir === "asc" ? "sorted-asc" : "sorted-desc");
+  }
+}
+
+async function updateListRows(count, update) {
+  const useLoading = count >= SELECT_ALL_LOADING_THRESHOLD;
+  if (useLoading) {
+    showContentLoading(t("processing"));
+    await nextPaint();
+  }
+  clearHoverPath();
+  squareChecked = null;
+  try {
+    update();
+  } finally {
+    if (useLoading) hideContentLoading();
+    else updateSelectionButtons();
   }
 }
 
@@ -2410,38 +2447,50 @@ async function setSort(key) {
   }
   saveSort();
   updateSortHeaders();
-  const useLoading = entries.length >= SELECT_ALL_LOADING_THRESHOLD;
-  if (useLoading) {
-    showContentLoading(t("processing"));
-    await nextPaint();
-  }
-  entries.sort(compareEntries);
-  render();
-  if (useLoading) hideContentLoading();
+  return updateListRows(entries.length, sortRows);
 }
 
-function focusPath(path) {
+function sortRows() {
+  entries.sort(compareEntries);
+  // Keep the existing controls and any in-flight folder size requests.
+  const rows = new Map();
+  for (const row of filesEl.rows) rows.set(row.fileItem, row);
+  let next = filesEl.firstElementChild;
+  for (const item of entries) {
+    const row = rows.get(item);
+    if (!row) continue; // Filtered out.
+    if (row === next) next = row.nextElementSibling;
+    else filesEl.insertBefore(row, next);
+  }
+}
+
+function focusRow(row) {
+  const path = row.fileItem.path;
   if (focusedPath === path) return;
   focusedPath = path;
   const old = filesEl.querySelector("tr.focused");
-  const next = filesEl.querySelector("tr[data-path=\"" + cssEscape(path) + "\"]");
   if (old) old.classList.remove("focused");
-  if (next) next.classList.add("focused");
+  row.classList.add("focused");
 }
 
-function hoverRow(row) {
+function hoverRow(target) {
   if (hoverPaused || backgroundInteractionLocked()) return;
+  const row = findRowFromTarget(target);
+  if (ps5Shortcuts && squareChecked === null && row && !row.classList.contains("show-checkbox")) {
+    row.classList.toggle("square-hint", !row.cells[0].contains(target));
+  }
   if (hoveredRow === row) return;
   clearHoverPath();
   hoveredRow = row;
   if (hoveredRow) {
     fillRowTools(hoveredRow);
     hoveredRow.classList.add("hovered");
+    if (squareChecked !== null) applySquareSelection(hoveredRow);
   }
 }
 
 function clearHoverPath() {
-  if (hoveredRow) hoveredRow.classList.remove("hovered");
+  if (hoveredRow) hoveredRow.classList.remove("hovered", "square-hint", "show-checkbox");
   hoveredRow = null;
 }
 
@@ -2475,58 +2524,73 @@ function bindPress(el, fn) {
 }
 
 function findRowFromTarget(target) {
-  while (target && target !== contentEl) {
-    if (target.tagName === "TR" && target.getAttribute("data-path") !== null) return target;
-    target = target.parentNode;
-  }
-  return null;
+  return target && target.closest("tr[data-path]");
 }
 
-function togglePath(path, checked) {
-  if (checked) selected.add(path);
-  else selected.delete(path);
-  const row = filesEl.querySelector("tr[data-path=\"" + cssEscape(path) + "\"]");
-  if (row) {
-    if (checked) row.classList.add("selected");
-    else row.classList.remove("selected");
-    const checkbox = row.querySelector("input[type=\"checkbox\"]");
-    if (checkbox) checkbox.checked = checked;
+function setRowChecked(row, checked) {
+  row.classList.toggle("selected", checked);
+  row.querySelector("input").checked = checked;
+}
+
+function selectRow(row, checked) {
+  if (checked) selected.add(row.fileItem.path);
+  else selected.delete(row.fileItem.path);
+  setRowChecked(row, checked);
+  updateSelectionButtons();
+}
+
+function applySquareSelection(row) {
+  row.classList.remove("square-hint");
+  row.classList.add("show-checkbox");
+  if (selected.has(row.fileItem.path) !== squareChecked) selectRow(row, squareChecked);
+}
+
+function releaseShortcuts(key) {
+  if (!key || key === "F2") {
+    squareHeld = false;
+    squareChecked = null;
   }
-  updateButtons();
+  if (!key || key === "F5") l1Held = false;
+}
+
+function resetSelection(updateVisibleRows = true) {
+  if (selected.size && updateVisibleRows) {
+    for (const row of filesEl.querySelectorAll("tr.selected")) setRowChecked(row, false);
+  }
+  selected.clear();
 }
 
 function clearSelection(updateVisibleRows) {
-  if (selected.size === 0) {
-    updateButtons();
-    return;
-  }
-  if (updateVisibleRows === false) {
-    selected.clear();
-    updateButtons();
-    return;
-  }
-  selected.forEach(path => {
-    const row = filesEl.querySelector("tr[data-path=\"" + cssEscape(path) + "\"]");
-    if (!row) return;
-    row.classList.remove("selected");
-    const checkbox = row.querySelector("input[type=\"checkbox\"]");
-    if (checkbox) checkbox.checked = false;
-  });
-  selected.clear();
+  resetSelection(updateVisibleRows);
   updateButtons();
 }
 
 const FILE_ACTIONS = { download: actionDownload, copy: actionCopy, move: actionMove, rename: actionRename, delete: actionDelete, favorite: actionFavorite };
 const ROW_ACTIONS = Object.keys(FILE_ACTIONS).filter(op => op !== "download" || !isPlayStationBrowser());
 const touchRowTools = window.matchMedia("(min-width: 641px) and (hover: none)");
+const fileButtons = Object.create(null);
+for (const op of Object.keys(FILE_ACTIONS)) {
+  const button = document.getElementById(op + "Btn");
+  if (!button) continue;
+  fileButtons[op] = button;
+  button.addEventListener("click", FILE_ACTIONS[op]);
+}
+
+const ps5Shortcuts = /PlayStation\s*5\b/i.test(navigator.userAgent) ? {
+  F1: { button: refreshBtn, key: "triangle" },
+  F5: { button: clearClipboardBtn, key: "l1" },
+  F6: { button: pasteBtn, key: "r1" },
+  F7: { button: fileButtons.copy, key: "l2" },
+  F8: { button: fileButtons.move, key: "r2" }
+} : null;
 
 function fillRowTools(row) {
   const tools = row.querySelector(".row-tools");
   if (tools.firstChild) return;
-  const name = row.querySelector(".name-text").textContent;
+  const name = displayName(row.fileItem);
   const locked = backgroundInteractionLocked();
   for (const op of ROW_ACTIONS) {
-    if (op === "favorite" && row.dataset.type !== "d") continue;
+    if (op === "favorite" && row.fileItem.type !== "d") continue;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "row-tool";
@@ -2534,23 +2598,20 @@ function fillRowTools(row) {
     button.disabled = locked;
     button.title = t(op);
     button.setAttribute("aria-label", button.title + ": " + name);
-    const icon = document.createElement("img");
-    icon.src = "/icon-" + op + ".png";
-    icon.alt = "";
-    button.appendChild(icon);
+    button.appendChild(createIcon(op));
     tools.appendChild(button);
   }
 }
 
-function runRowAction(item, action) {
+function runRowAction(row, action) {
   if (backgroundInteractionLocked()) return;
   if (action === actionFavorite) {
-    action(item);
+    action(row.fileItem);
     return;
   }
-  clearSelection();
-  togglePath(item.path, true);
-  focusPath(item.path);
+  resetSelection();
+  selectRow(row, true);
+  focusRow(row);
   action();
 }
 
@@ -2686,13 +2747,14 @@ function sizeCell(item) {
 
 function render() {
   hoveredRow = null;
+  squareChecked = null;
   const visible = visibleEntries();
   const fragment = document.createDocumentFragment();
 
   for (const item of visible) {
     const tr = document.createElement("tr");
+    tr.fileItem = item;
     tr.dataset.path = item.path;
-    tr.dataset.name = item.name;
     tr.dataset.type = item.type;
     tr.className = (selected.has(item.path) ? "selected " : "") +
       (focusedPath === item.path ? "focused" : "");
@@ -2716,15 +2778,13 @@ function render() {
     nameText.className = "name-text";
     nameText.textContent = displayName(item);
     nameBtn.title = displayPath(item.path);
-    const iconImg = document.createElement("img");
+    const iconImg = createIcon(item.type === "d" ? "folder" :
+      isPkgPackage(item) ? "pkg" :
+      isElfFile(item) ? "elf" :
+      isSupportedArchive(item) ? "archive" :
+      isPreviewableImage(item) ? "image" :
+      isEditableText(item) ? "file" : "generic");
     iconImg.className = "icon" + (isSpecialDirectory(item) ? " special-folder-icon" : "");
-    iconImg.src = item.type === "d" ? "/icon-folder.png" :
-      isPkgPackage(item) ? "/icon-pkg.png" :
-      isElfFile(item) ? "/icon-elf.png" :
-      isSupportedArchive(item) ? "/icon-archive.png" :
-      isPreviewableImage(item) ? "/icon-image.png" :
-      isEditableText(item) ? "/icon-file.png" : "/icon-generic.png";
-    iconImg.alt = "";
     nameBtn.appendChild(iconImg);
     nameBtn.appendChild(nameText);
     const nameCell = document.createElement("div");
@@ -2746,12 +2806,6 @@ function render() {
     modeBtn.title = ntfs ? t("ntfsPermissions") : virtualStorage ? t("smbPermissions") : t("permissionChangeTitle", { name: displayName(item) });
     modeBtn.setAttribute("aria-label", modeBtn.title);
     modeBtn.disabled = virtualStorage || busy || Boolean(loadingPath);
-    modeBtn.addEventListener("click", event => {
-      event.preventDefault();
-      event.stopPropagation();
-      focusPath(item.path);
-      openPermissionDialog(item);
-    });
     modeTd.appendChild(modeBtn);
 
     appendChildren(
@@ -2921,11 +2975,16 @@ function setClipboard(op) {
   setStatus(t("selectedForPaste", { name: itemTitle(items), verb: op === "move" ? t("move") : t("paste") }));
 }
 
-function clearClipboard() {
-  if (busy || loadingPath) return;
-  clipboard = null;
-  renderClipboard();
-  setStatus(t("clipboardCleared"));
+function cancelSelection() {
+  if (backgroundInteractionLocked()) return;
+  squareChecked = null;
+  if (clipboard) {
+    clipboard = null;
+    renderClipboard();
+    setStatus(t("clipboardCleared"));
+  }
+  resetSelection();
+  updateSelectionButtons();
 }
 
 function pathsTouchClipboard(paths) {
@@ -3745,14 +3804,10 @@ document.getElementById("mkdirBtn").addEventListener("click", () => {
   if (!name) return;
   runImmediateAction(t("mkdir"), () => api("/api/mkdir", { path, name }));
 });
-for (const op of Object.keys(FILE_ACTIONS)) {
-  const button = document.getElementById(op + "Btn");
-  if (button) button.addEventListener("click", FILE_ACTIONS[op]);
-}
 pasteBtn.addEventListener("click", actionPaste);
 installPkgBtn.addEventListener("click", actionInstallSelectedPkgs);
 extractBtn.addEventListener("click", actionExtractSelected);
-clearClipboardBtn.addEventListener("click", clearClipboard);
+clearClipboardBtn.addEventListener("click", cancelSelection);
 uploadBtn.addEventListener("click", actionUploadFiles);
 uploadMenuBtn.addEventListener("click", toggleUploadMenu);
 uploadFolderBtn.addEventListener("click", actionUploadFolder);
@@ -3871,7 +3926,10 @@ window.addEventListener("resize", () => {
 });
 window.addEventListener("pagehide", clearHiddenFolderSizes);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) clearHiddenFolderSizes();
+  if (document.hidden) {
+    releaseShortcuts();
+    clearHiddenFolderSizes();
+  }
 });
 window.addEventListener("beforeunload", event => {
   if (!historyBlocked()) return;
@@ -3941,14 +3999,50 @@ document.addEventListener("click", event => {
 document.addEventListener("mousedown", () => {
   document.body.classList.remove("keyboard-navigation");
 }, true);
-document.addEventListener("keydown", event => {
-  // PS5 WebView maps Triangle to F1.
-  if ((event.key === "F1" || event.keyCode === 112) && event.cancelable &&
-      /PlayStation\s*5\b/i.test(navigator.userAgent)) {
+
+function ps5Key(event) {
+  return event.keyCode >= 112 && event.keyCode <= 121 ? "F" + (event.keyCode - 111) : event.key;
+}
+
+if (ps5Shortcuts) {
+  document.addEventListener("keyup", event => releaseShortcuts(ps5Key(event)), true);
+  window.addEventListener("blur", () => releaseShortcuts());
+}
+
+function handlePs5Shortcut(event) {
+  const key = ps5Key(event);
+  // PS5 can repeat keydown without event.repeat. A held L1 must not go Back.
+  if ((key === "F2" && squareHeld) || (key === "F5" && l1Held)) {
     event.preventDefault();
-    if (!event.repeat && initLoadingEl.hidden) refreshBtn.click();
-    return;
+    return true;
   }
+  const shortcut = ps5Shortcuts[key];
+  const button = key === "F2" ? hoveredRow && hoveredRow.querySelector("input") :
+    shortcut && shortcut.button;
+  // L1 also clears a selection before the clipboard buttons appear.
+  if (button === clearClipboardBtn) {
+    if (!clipboard && !selected.size) return false;
+  } else if (!button || button.hidden || (button.disabled && button !== refreshBtn)) return false;
+  // Always suppress Triangle's full-page reload, even while Refresh is disabled.
+  if (button !== refreshBtn && (backgroundInteractionLocked() ||
+      /^(SELECT|TEXTAREA)$/.test(event.target.tagName) ||
+      (event.target.tagName === "INPUT" && event.target.type !== "checkbox"))) return false;
+  event.preventDefault();
+  if (!event.repeat && initLoadingEl.hidden) {
+    if (button === clearClipboardBtn) {
+      l1Held = true;
+      cancelSelection();
+    } else if (key === "F2") {
+      squareHeld = true;
+      squareChecked = !button.checked;
+      applySquareSelection(hoveredRow);
+    } else button.click();
+  }
+  return true;
+}
+
+document.addEventListener("keydown", event => {
+  if (ps5Shortcuts && event.cancelable && handlePs5Shortcut(event)) return;
   if (event.key === "Tab" || event.keyCode === 9 ||
       (event.keyCode >= 37 && event.keyCode <= 40)) {
     document.body.classList.add("keyboard-navigation");
@@ -4020,7 +4114,7 @@ filesEl.addEventListener("focusin", event => {
   const row = findRowFromTarget(event.target);
   if (row) {
     fillRowTools(row);
-    focusPath(row.dataset.path);
+    focusRow(row);
   }
 });
 filesEl.addEventListener("change", event => {
@@ -4029,38 +4123,32 @@ filesEl.addEventListener("change", event => {
     return;
   }
   const row = findRowFromTarget(event.target);
-  if (row && event.target.type === "checkbox") togglePath(row.dataset.path, event.target.checked);
+  if (row && event.target.type === "checkbox") selectRow(row, event.target.checked);
 });
 filesEl.addEventListener("click", event => {
   if (busy || loadingPath) {
     event.preventDefault();
     return;
   }
-  const row = findRowFromTarget(event.target);
+  const target = event.target.closest("button");
+  if (!target || target.disabled) return;
+  const row = findRowFromTarget(target);
   if (!row) return;
-  let target = event.target;
-  if (target.classList.contains("size-action")) {
-    if (target.disabled || backgroundInteractionLocked()) return;
-    focusPath(row.dataset.path);
-    measureFolder(target, row.dataset.path);
-    return;
-  }
-  while (target && target !== row && !target.classList.contains("row-action") &&
-      !target.classList.contains("row-tool")) target = target.parentNode;
-  if (target === row) return;
-  const item = {
-    path: row.dataset.path,
-    name: row.dataset.name,
-    type: row.dataset.type,
-    displayName: decodeFsText(row.dataset.name)
-  };
+  const item = row.fileItem;
   if (target.classList.contains("row-tool")) {
     event.preventDefault();
     event.stopPropagation();
-    runRowAction(item, FILE_ACTIONS[target.dataset.action]);
+    runRowAction(row, FILE_ACTIONS[target.dataset.action]);
     return;
   }
-  focusPath(item.path);
+  focusRow(row);
+  if (target.classList.contains("size-action")) return measureFolder(target, item.path);
+  if (target.classList.contains("mode-action")) {
+    event.preventDefault();
+    event.stopPropagation();
+    return openPermissionDialog(item);
+  }
+  if (!target.classList.contains("row-action")) return;
   if (item.type === "d") {
     setTimeout(async () => {
       if (!await load(item.path, undefined, false, true, "push")) {
@@ -4073,7 +4161,7 @@ filesEl.addEventListener("click", event => {
   else if (isSupportedArchive(item)) openExtractDialogForItems([item]);
   else if (isPreviewableImage(item)) openImagePreview(item);
   else if (isEditableText(item)) openTextEditor(item);
-  else togglePath(item.path, !selected.has(item.path));
+  else selectRow(row, !selected.has(item.path));
 });
 selectAllEl.addEventListener("change", async () => {
   if (busy || loadingPath) {
@@ -4081,20 +4169,18 @@ selectAllEl.addEventListener("change", async () => {
     return;
   }
   const checked = selectAllEl.checked;
-  const visible = visibleEntries();
-  const useLoading = visible.length >= SELECT_ALL_LOADING_THRESHOLD;
-  if (useLoading) {
-    showContentLoading(t("processing"));
-    await nextPaint();
-  }
-  selected.clear();
-  if (checked) visible.forEach(item => selected.add(item.path));
-  render();
-  if (useLoading) hideContentLoading();
+  await updateListRows(filesEl.rows.length, () => {
+    if (!checked) return resetSelection();
+    selected.clear();
+    for (const row of filesEl.rows) {
+      selected.add(row.fileItem.path);
+      setRowChecked(row, true);
+    }
+  });
 });
 contentEl.addEventListener("mousemove", event => {
   document.body.classList.remove("keyboard-navigation");
-  hoverRow(findRowFromTarget(event.target));
+  hoverRow(event.target);
 });
 contentEl.addEventListener("mouseleave", () => hoverRow(null));
 contentEl.addEventListener("scroll", () => {
