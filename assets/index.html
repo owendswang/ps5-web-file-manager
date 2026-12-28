@@ -184,20 +184,56 @@
   <div id="smbManagerOverlay" class="permission-overlay" hidden>
     <section class="permission-panel smb-manager-panel" role="dialog" aria-modal="true" aria-labelledby="smbManagerTitle">
       <h2 id="smbManagerTitle" class="permission-title" data-i18n="manageSmb"></h2>
-      <div id="smbConnectionList" class="smb-connection-list"></div>
-      <div id="smbSharePicker" hidden>
-        <label for="smbShareSelect" data-i18n="smbChooseShare"></label>
-        <select id="smbShareSelect"></select>
-        <p class="smb-connections-empty" data-i18n="smbShareHint"></p>
-        <div class="permission-actions">
-          <button id="smbShareConnectBtn" class="primary" type="button" data-i18n="smbConnect"></button>
-          <button id="smbShareCancelBtn" type="button" data-i18n="cancel"></button>
+      <div id="smbConnectionList" class="smb-connection-list">
+        <div class="path-head" aria-hidden="true">
+          <span data-i18n="pathProtocol"></span>
+          <span data-i18n="pathHost"></span>
+          <span data-i18n="pathPort"></span>
+          <span data-i18n="pathUser"></span>
+          <span data-i18n="pathPassword"></span>
+          <span data-i18n="pathDirectory"></span>
         </div>
+        <div id="pathRows"></div>
+        <div class="smb-connections-empty" data-i18n="smbConnectionsEmpty"></div>
       </div>
-      <div id="smbManagerActions" class="permission-actions">
+      <form id="pathForm" class="path-form" method="post" autocomplete="off" novalidate hidden>
+        <label><span data-i18n="pathProtocol"></span>
+          <select name="protocol">
+            <option value="smb">SMB</option>
+            <option value="ftp">FTP</option>
+            <option value="webdav">WebDAV</option>
+            <option value="local" data-i18n="pathLocal"></option>
+          </select>
+        </label>
+        <label class="path-host"><span data-i18n="pathHost"></span>
+          <input name="host" value="192.168.1." placeholder="192.168.1.10" lang="en" inputmode="url" autocapitalize="off" spellcheck="false">
+        </label>
+        <label><span data-i18n="pathPort"></span>
+          <input name="port" inputmode="numeric">
+        </label>
+        <label class="path-account"><span data-i18n="pathUser"></span>
+          <input name="username" autocapitalize="off" spellcheck="false">
+        </label>
+        <label class="path-account"><span data-i18n="pathPassword"></span>
+          <input name="password" type="password" autocomplete="off">
+        </label>
+        <div class="path-directory">
+          <label><span data-i18n="pathDirectory"></span>
+            <input name="directory" value="/" autocapitalize="off" spellcheck="false">
+          </label>
+          <select name="share" hidden></select>
+        </div>
+        <div class="path-actions">
+          <button name="apply" class="primary" type="button" disabled></button>
+          <button name="duplicate" type="button" data-i18n="copy"></button>
+          <button name="discard" class="danger" type="button" data-i18n="cancel"></button>
+        </div>
+      </form>
+      <div class="permission-actions">
         <button id="smbManagerAddBtn" class="primary" type="button" data-i18n="addSmb"></button>
         <button id="smbManagerCloseBtn" type="button" data-i18n="close"></button>
       </div>
+      <div id="pathLoading" class="content-loading content-loading-text" role="status" hidden></div>
     </section>
   </div>
 

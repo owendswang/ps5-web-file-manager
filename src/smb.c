@@ -48,7 +48,7 @@ static size_t connection_count;
 static pthread_once_t config_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t config_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t client_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int config_error;
+static _Atomic int config_error;
 static char client_error[512];
 static uint32_t client_status;
 static int refreshing_spaces;
@@ -72,6 +72,25 @@ static size_t connection_index(const char *path) {
   for(index = 0; index < connection_count; index++)
     if(!strcmp(connections[index].address.path, path)) break;
   return index;
+}
+
+/* Caller holds config_mutex. A nested saved path takes precedence over its parent. */
+static size_t current_space_index(const char *path) {
+  size_t best = connection_count, longest = 0;
+  for(size_t i = 0; i < connection_count; i++) {
+    const char *root = connections[i].address.path;
+    size_t len = strlen(root);
+    if(len > longest && smb_path_current(path, root)) {
+      best = i;
+      longest = len;
+    }
+  }
+  return best;
+}
+
+static int can_probe_remote(const saved_smb_t *saved) {
+  const char *user = saved->address.user;
+  return saved->authenticated || !user[0] || !strcasecmp(user, "Guest") || !strcasecmp(user, "anonymous");
 }
 
 static int copy_field(char *out, size_t size, const char *in, size_t len) {
@@ -133,8 +152,7 @@ int smb_parse_address(const char *input, smb_address_t *a) {
   end = strchr(share, '/');
   if(!end) end = share + strlen(share);
   if(end == share || copy_field(a->share, sizeof(a->share), share, (size_t)(end - share))) goto invalid;
-  if(strchr(a->share, '?') || strchr(a->share, '#') ||
-     !strcmp(a->share, ".") || !strcmp(a->share, "..")) goto invalid;
+  if(strchr(a->share, '?') || !strcmp(a->share, ".") || !strcmp(a->share, "..")) goto invalid;
   if(*end && copy_field(a->relative, sizeof(a->relative), end + 1, strlen(end + 1))) return -1;
   size_t len = strlen(a->relative);
   while(len && a->relative[len - 1] == '/') a->relative[--len] = 0;
@@ -244,6 +262,11 @@ static int save_config(int kind) {
   return write_config_file(names[kind], write_connections, kind);
 }
 
+static int smb_login_failed(uint32_t status) {
+  return status == SMB2_STATUS_LOGON_FAILURE || status == SMB2_STATUS_WRONG_PASSWORD ||
+    status == SMB2_STATUS_WRONG_PASSWORD_CORE || status == SMB2_STATUS_NO_SUCH_USER;
+}
+
 static struct smb2_context *connect_address(const smb_address_t *a) {
   client_error[0] = 0;
   client_status = 0;
@@ -285,10 +308,8 @@ static struct smb2_context *connect_address(const smb_address_t *a) {
     }
     uint32_t status = smb2_get_nterror(ctx);
     client_status = status;
-    int auth_error = status == SMB2_STATUS_LOGON_FAILURE ||
-      status == SMB2_STATUS_WRONG_PASSWORD || status == SMB2_STATUS_ACCESS_DENIED;
     smb2_destroy_context(ctx);
-    errno = auth_error ? EACCES : -result;
+    errno = smb_login_failed(status) ? EACCES : -result;
   }
   return NULL;
 }
@@ -297,39 +318,33 @@ struct smb2_context *smb_connect_path(const char *path, smb_address_t *a) {
   if(smb_parse_address(path, a)) return NULL;
   pthread_once(&config_once, load_config);
   pthread_mutex_lock(&config_mutex);
-  size_t matched = 0;
-  for(size_t i = 0; i < connection_count; i++) {
-    smb_address_t *saved = &connections[i].address;
-    size_t len = strlen(saved->path);
-    if(len >= matched && smb_path_current(a->path, saved->path)) {
-      strcpy(a->user, saved->user);
-      strcpy(a->domain, saved->domain);
-      strcpy(a->password, saved->password);
-      matched = len;
-    }
+  size_t index = current_space_index(a->path);
+  int found = index < connection_count;
+  if(found) {
+    const smb_address_t *saved = &connections[index].address;
+    strcpy(a->user, saved->user);
+    strcpy(a->domain, saved->domain);
+    strcpy(a->password, saved->password);
   }
   pthread_mutex_unlock(&config_mutex);
-  if(!matched) { errno = ENOENT; return NULL; }
+  if(!found) { errno = ENOENT; return NULL; }
   return connect_address(a);
 }
 
-int storage_remote_address(const char *path,smb_address_t *address) {
-  pthread_once(&config_once,load_config);
-  if(config_error) { errno=config_error; return -1; }
+int storage_remote_address(const char *path, smb_address_t *address) {
+  pthread_once(&config_once, load_config);
+  if(config_error) { errno = config_error; return -1; }
   pthread_mutex_lock(&config_mutex);
-  size_t found=connection_count,length=0;
-  for(size_t i=0;i<connection_count;i++) {
-    const char *root=connections[i].address.path;
-    if(strlen(root)>length && smb_path_current(path,root)) { found=i; length=strlen(root); }
+  size_t index = current_space_index(path);
+  int error = 0;
+  if(index == connection_count) error = ENOENT;
+  else {
+    *address = connections[index].address;
+    if(!can_probe_remote(&connections[index])) error = EACCES;
   }
-  int result=-1;
-  if(found<connection_count) {
-    *address=connections[found].address;
-    result=0;
-    if(!connections[found].authenticated && address->user[0] &&
-       strcasecmp(address->user,"anonymous") && strcasecmp(address->user,"Guest")) { errno=EACCES; result=-1; }
-  } else errno=ENOENT;
-  pthread_mutex_unlock(&config_mutex); return result;
+  pthread_mutex_unlock(&config_mutex);
+  if(error) { errno = error; return -1; }
+  return 0;
 }
 
 typedef struct share_enum_result {
@@ -358,6 +373,7 @@ static const char *path_error_code(int error) {
 }
 
 static const char *smb_error_code(int error, uint32_t status, const char *detail, const char *fallback) {
+  if(smb_login_failed(status)) return "smb_password_required";
   switch(status) {
     case SMB2_STATUS_BAD_NETWORK_NAME: return "smb_share_not_found";
     case SMB2_STATUS_NO_SUCH_FILE:
@@ -438,7 +454,7 @@ enum MHD_Result api_smb_shares(struct MHD_Connection *conn, const char *body, si
   snprintf(detail, sizeof(detail), "%s", ctx ? smb2_get_error(ctx) : client_error);
   if(status && !detail[0]) snprintf(detail, sizeof(detail), "share enumeration failed (%d)", status);
   SMB_DEBUG("share enumeration server=%s status=%d detail=%s", a.server, status, detail);
-  int password_required = status == -EACCES || status == 5;
+  int password_required = !a.password[0] && (status == -EACCES || status == 5);
   const char *code = password_required ? "smb_password_required" :
     smb_error_code(-status, ctx ? smb2_get_nterror(ctx) : client_status, detail, "smb_share_enum_failed");
   if(result.reply) smb2_free_data(ctx, result.reply);
@@ -450,17 +466,61 @@ enum MHD_Result api_smb_shares(struct MHD_Connection *conn, const char *body, si
   return send_buffer(conn, MHD_HTTP_OK, json.data, "application/json");
 }
 
+static void set_space(saved_smb_t *saved, unsigned long long block,
+                      unsigned long long available, unsigned long long total) {
+  saved->available = 1;
+  saved->free_bytes = available * block;
+  saved->total_bytes = total * block;
+}
+
 static void local_space(saved_smb_t *saved) {
   struct stat st;
   struct statvfs vfs;
-  const char *path=saved->address.path;
-  saved->available = wfm_stat(path,&st) || !S_ISDIR(st.st_mode) ? 0 :
-    wfm_statvfs(path,&vfs) ? -1 : 1;
-  if(saved->available == 1) {
-    unsigned long long block = vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize;
-    saved->free_bytes = vfs.f_bavail * block;
-    saved->total_bytes = vfs.f_blocks * block;
-  }
+  const char *path = saved->address.path;
+  if(wfm_stat(path, &st) || !S_ISDIR(st.st_mode)) saved->available = 0;
+  else if(wfm_statvfs(path, &vfs)) saved->available = -1;
+  else set_space(saved, vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize, vfs.f_bavail, vfs.f_blocks);
+}
+
+/* A reachable directory can have unknown capacity (-1). Only 0 means unavailable. */
+static void net_space(saved_smb_t *saved) {
+  struct statvfs vfs;
+  if(net_probe(&saved->address, &vfs)) saved->available = 0;
+  else if(!vfs.f_frsize) saved->available = -1;
+  else set_space(saved, vfs.f_frsize, vfs.f_bavail, vfs.f_blocks);
+}
+
+static void smb_space(saved_smb_t *saved, struct smb2_context *ctx) {
+  const smb_address_t *a = &saved->address;
+  struct smb2_statvfs vfs;
+  if(!ctx) saved->available = 0;
+  else if(smb2_statvfs(ctx, a->relative, &vfs)) {
+    saved->available = -1;
+    SMB_DEBUG("capacity query failed server=%s share=%s path=%s ntstatus=0x%08x detail=%s",
+              a->server, a->share, a->relative, (unsigned int)smb2_get_nterror(ctx), smb2_get_error(ctx));
+  } else set_space(saved, vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize, vfs.f_bavail, vfs.f_blocks);
+}
+
+/* Caller holds config_mutex. Write the new protocol first so a failed edit keeps the old path. */
+static int save_connection(size_t index, const saved_smb_t *saved) {
+  size_t old_count = connection_count;
+  saved_smb_t old = connections[index];
+  int kind = config_kind(saved->address.path);
+  int old_kind = index < old_count ? config_kind(old.address.path) : kind;
+  connections[index] = *saved;
+  if(index == old_count) connection_count++;
+
+  int result = save_config(kind);
+  int migrate = !result && old_kind != kind;
+  if(migrate) result = save_config(old_kind);
+  if(!result) return 0;
+
+  int error = errno;
+  connections[index] = old;
+  connection_count = old_count;
+  if(migrate && save_config(kind)) config_error = errno;
+  errno = error;
+  return -1;
 }
 
 enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body, size_t size, int connecting) {
@@ -513,26 +573,22 @@ enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body, size_
       return send_json_error_detail(conn, MHD_HTTP_BAD_REQUEST, strerror(error), path_error_code(error), strerror(error));
     }
     wfm_closedir(dir);
-    if(builtin_local_path(a.path)) { duplicate = 1; goto respond; }
-    local_space(&added);
+    duplicate = builtin_local_path(a.path);
+    if(!duplicate) local_space(&added);
   } else if(net_path(a.path)) {
-    struct statvfs space;
-    if(net_probe(&a,&space)) {
-      int error=errno;
-      return send_json_error_detail(conn,MHD_HTTP_BAD_GATEWAY,"Remote connection failed",
-                                    net_error_code(error),net_error_detail());
-    }
-    added.available=space.f_frsize?1:-1;
-    if(space.f_frsize) {
-      added.free_bytes=(unsigned long long)space.f_bavail*space.f_frsize;
-      added.total_bytes=(unsigned long long)space.f_blocks*space.f_frsize;
+    net_space(&added);
+    if(!added.available) {
+      int error = errno;
+      return send_json_error_detail(conn, MHD_HTTP_BAD_GATEWAY, "Remote connection failed",
+                                    net_error_code(error), net_error_detail());
     }
   } else {
     smb_lock();
     struct smb2_context *ctx = connect_address(&a);
     struct smb2dir *dir = ctx ? smb2_opendir(ctx, a.relative) : NULL;
     if(!dir) {
-      int password_required = !ctx && errno == EACCES;
+      /* Tree Connect can deny a share after a successful login. Keep the saved password. */
+      int password_required = !ctx && !a.password[0] && errno == EACCES;
       int error = ctx ? nterror_to_errno(smb2_get_nterror(ctx)) : errno;
       char detail[512];
       snprintf(detail, sizeof(detail), "%s", ctx ? smb2_get_error(ctx) : client_error);
@@ -546,22 +602,30 @@ enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body, size_
                                     code, detail);
     }
     smb2_closedir(ctx, dir);
-    struct smb2_statvfs vfs;
-    int has_space = !smb2_statvfs(ctx, a.relative, &vfs);
-    if(!has_space) SMB_DEBUG("capacity query failed server=%s share=%s path=%s ntstatus=0x%08x detail=%s",
-                            a.server, a.share, a.relative, (unsigned int)smb2_get_nterror(ctx), smb2_get_error(ctx));
+    smb_space(&added, ctx);
     smb2_destroy_context(ctx);
     smb_unlock();
-    added.available = has_space ? 1 : -1;
-    if(has_space) {
-      unsigned long long block = vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize;
-      added.free_bytes = vfs.f_bavail * block;
-      added.total_bytes = vfs.f_blocks * block;
-    }
   }
+  char *replace = connecting ? NULL : fs_path_value(body_form_value(body, size, "replace"));
   pthread_mutex_lock(&config_mutex);
-  size_t index = connection_index(a.path);
-  duplicate = !connecting && index < connection_count;
+  size_t target = connection_index(a.path);
+  /* The row editor sends an empty original path for a new row (insert only). */
+  int editing = replace && *replace;
+  size_t index = editing ? connection_index(replace) : target;
+  if(replace) {
+    free(replace);
+    if(editing && index == connection_count) {
+      pthread_mutex_unlock(&config_mutex);
+      return send_json_error_detail(conn, MHD_HTTP_CONFLICT, "Path changed", "smb_connection_changed", NULL);
+    }
+    if(duplicate || (target < connection_count && (!editing || target != index))) {
+      pthread_mutex_unlock(&config_mutex);
+      return send_json_error_detail(conn, MHD_HTTP_CONFLICT, "Path already saved", "storage_path_exists", NULL);
+    }
+  } else if(duplicate) {
+    pthread_mutex_unlock(&config_mutex);
+    goto respond;
+  } else duplicate = !connecting && index < connection_count;
   if(connecting && (index == connection_count ||
       strcmp(connections[index].address.user, a.user) || strcmp(connections[index].address.domain, a.domain))) {
     pthread_mutex_unlock(&config_mutex);
@@ -571,12 +635,9 @@ enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body, size_
     pthread_mutex_unlock(&config_mutex);
     return send_json_error_detail(conn, MHD_HTTP_BAD_REQUEST, "too many saved paths", "storage_limit_reached", NULL);
   }
-  saved_smb_t old = connections[index];
-  size_t old_count = connection_count;
-  connections[index] = added;
-  if(index == connection_count) connection_count++;
-  int result = connecting ? 0 : save_config(config_kind(a.path));
-  if(result) { connections[index] = old; connection_count = old_count; }
+  int result = 0;
+  if(connecting) connections[index] = added;
+  else result = save_connection(index, &added);
   pthread_mutex_unlock(&config_mutex);
   if(result) return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not save storage configuration", "storage_config_save_failed", strerror(errno));
 respond: {
@@ -593,33 +654,15 @@ respond: {
 enum MHD_Result api_smb_remove(struct MHD_Connection *conn, const char *body, size_t size) {
   char *path = fs_path_value(body_form_value(body, size, "path"));
   trim_whitespace(path);
-  if(!path || (!remote_path(path) && path[0] != '/') || strlen(path) >= PATH_MAX) {
-    free(path);
-    return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid saved path");
-  }
-  if(path[0] == '/') trim_local_path(path);
-  else {
-    smb_address_t a;
-    if(parse_saved_address(path, &a)) {
-      free(path);
-      return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid saved path");
-    }
-    free(path);
-    path = strdup(a.path);
-    if(!path) return send_json_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "out of memory");
-  }
-  if(has_active_task()) {
-    free(path);
-    return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
-  }
-  pthread_once(&config_once, load_config);
-  if(config_error) {
-    free(path);
-    return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not read storage configuration", "storage_config_read_failed", strerror(config_error));
-  }
-  pthread_mutex_lock(&config_mutex);
-  size_t index = connection_index(path);
+  smb_address_t address;
+  int invalid = !path || strlen(path) >= PATH_MAX || parse_saved_address(path, &address);
   free(path);
+  if(invalid) return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid saved path");
+  if(has_active_task()) return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
+  pthread_once(&config_once, load_config);
+  if(config_error) return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not read storage configuration", "storage_config_read_failed", strerror(config_error));
+  pthread_mutex_lock(&config_mutex);
+  size_t index = connection_index(address.path);
   int result = 0;
   if(index < connection_count) {
     saved_smb_t removed = connections[index];
@@ -638,31 +681,15 @@ enum MHD_Result api_smb_remove(struct MHD_Connection *conn, const char *body, si
   return send_buffer(conn, MHD_HTTP_OK, strdup("{\"ok\":true}"), "application/json");
 }
 
-static int can_probe_remote(const saved_smb_t *saved) {
-  const char *user = saved->address.user;
-  return saved->authenticated || !user[0] || !strcasecmp(user, "Guest") || !strcasecmp(user, "anonymous");
-}
-
 static void refresh_saved_space(saved_smb_t *saved) {
   if(saved->address.path[0] == '/') {
     local_space(saved);
   } else if(net_path(saved->address.path)) {
-    struct statvfs vfs;
-    saved->available=net_probe(&saved->address,&vfs)?0:vfs.f_frsize?1:-1;
-    if(saved->available==1) {
-      saved->free_bytes=(unsigned long long)vfs.f_bavail*vfs.f_frsize;
-      saved->total_bytes=(unsigned long long)vfs.f_blocks*vfs.f_frsize;
-    }
+    net_space(saved);
   } else {
     smb_lock();
     struct smb2_context *ctx = connect_address(&saved->address);
-    struct smb2_statvfs vfs;
-    saved->available = ctx ? (!smb2_statvfs(ctx, saved->address.relative, &vfs) ? 1 : -1) : 0;
-    if(saved->available == 1) {
-      unsigned long long block = vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize;
-      saved->free_bytes = vfs.f_bavail * block;
-      saved->total_bytes = vfs.f_blocks * block;
-    }
+    smb_space(saved, ctx);
     if(ctx) smb2_destroy_context(ctx);
     smb_unlock();
   }
@@ -699,18 +726,6 @@ static void *refresh_spaces(void *current) {
   refreshing_spaces = 0;
   pthread_mutex_unlock(&config_mutex);
   return NULL;
-}
-
-static size_t current_space_index(const char *current) {
-  size_t current_index = connection_count, current_length = 0;
-  for(size_t i = 0; i < connection_count; i++) {
-    size_t len = strlen(connections[i].address.path);
-    if(len > current_length && smb_path_current(current, connections[i].address.path)) {
-      current_length = len;
-      current_index = i;
-    }
-  }
-  return current_index;
 }
 
 void smb_append_spaces(strbuf_t *json, const char *current, int *first, int refresh) {

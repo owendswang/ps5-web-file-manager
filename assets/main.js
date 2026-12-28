@@ -40,7 +40,7 @@ let downloadAck = 0;
 let uploadXhr = null;
 let L = {};
 
-const APP_VERSION = "v1.18";
+const APP_VERSION = "v1.19";
 // Keep the existing storage prefix so saved passwords remain readable.
 const REMOTE_PASSWORD_KEY = "ps5-web-file-mgr:smb-password:";
 const remotePasswords = {};
@@ -75,10 +75,10 @@ const smbManagerOverlayEl = document.getElementById("smbManagerOverlay");
 const smbConnectionListEl = document.getElementById("smbConnectionList");
 const smbManagerAddBtn = document.getElementById("smbManagerAddBtn");
 const smbManagerCloseBtn = document.getElementById("smbManagerCloseBtn");
-const smbSharePickerEl = document.getElementById("smbSharePicker");
-const smbShareSelectEl = document.getElementById("smbShareSelect");
-const smbManagerActionsEl = document.getElementById("smbManagerActions");
-let smbShareChoice = null;
+const pathTemplate = document.getElementById("pathForm");
+const pathRows = document.getElementById("pathRows");
+const pathLoadingEl = document.getElementById("pathLoading");
+let openingPaths = false;
 let remoteConnections = [];
 let storagePaths = [];
 const statusEl = document.getElementById("statusText");
@@ -350,8 +350,9 @@ function hideContentLoading() {
 async function request(path, params, options) {
   const qs = new URLSearchParams(params || {});
   const fetchOptions = Object.assign({ method: "POST" }, options || {});
+  const checkRemote = path.indexOf("/api/smb/") !== 0 && path.indexOf("/api/storage/") !== 0 && path !== "/api/space";
   let fields = params;
-  if (path.indexOf("/api/smb/") !== 0 && path.indexOf("/api/storage/") !== 0 && path !== "/api/space") {
+  if (checkRemote) {
     await ensureRemotePaths(params);
     if (fetchOptions.body && fetchOptions.headers &&
         fetchOptions.headers["Content-Type"] === "application/x-www-form-urlencoded") {
@@ -376,7 +377,7 @@ async function request(path, params, options) {
     error.code = data.error_code;
     error.detail = data.error_arg;
     // Recheck browser credentials on the next operation after a backend restart/error.
-    if (path.indexOf("/api/smb/") !== 0 && path.indexOf("/api/storage/") !== 0 && path !== "/api/space") {
+    if (checkRemote) {
       for (const root of Object.keys(remoteReady)) delete remoteReady[root];
     }
     throw error;
@@ -912,7 +913,7 @@ function fitSpaceOptions() {
   select.title = selected ? selected.title : "";
 }
 
-async function refreshSpaces(rescan, initial) {
+async function refreshSpaces(rescan, mode) {
   const path = cwd;
   try {
     const data = await api("/api/space", rescan ? { path, rescan: "1" } : { path });
@@ -926,7 +927,6 @@ async function refreshSpaces(rescan, initial) {
       if (!next) forgetRemotePassword(previous.path);
       else if (next.user !== previous.user || next.domain !== previous.domain) delete remoteReady[previous.path];
     }
-    if (!smbManagerOverlayEl.hidden && !localActionBusy) renderSmbConnections();
     updateSpecialStoragePaths(spaces);
     const select = document.createElement("select");
     select.id = "spaceSelect";
@@ -970,7 +970,7 @@ async function refreshSpaces(rescan, initial) {
     if (currentIndex < 0 && cwd.charAt(0) === "/") {
       currentIndex = internalIndex;
       // PS5 keeps empty mount points after removal. Resolve them before seeding Back history.
-      if (initial && internalIndex >= 0 &&
+      if (mode === "initial" && internalIndex >= 0 &&
           (/^\/mnt\/(?:usb[0-7]|ext[01])(?:\/|$)/.test(path) || isNtfsPath(path))) {
         cwd = select.options[internalIndex].value;
       }
@@ -1007,6 +1007,7 @@ async function refreshSpaces(rescan, initial) {
     }
   } catch (err) {
     renderAddressPath();
+    if (mode === "manage") throw err;
   }
 }
 
@@ -1014,16 +1015,20 @@ function spaceNavigationLocked() {
   return backgroundInteractionLocked() || !contentLoadingEl.hidden;
 }
 
-function remotePasswordPaths(path) {
-  const paths = [path].concat(Object.keys(remotePasswords));
+function* remotePasswordPaths(path) {
+  // Try the current key first. Only scan for legacy aliases on a miss or removal.
+  yield path;
+  const paths = new Set(Object.keys(remotePasswords));
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && key.indexOf(REMOTE_PASSWORD_KEY) === 0) paths.push(key.slice(REMOTE_PASSWORD_KEY.length));
+      if (key && key.indexOf(REMOTE_PASSWORD_KEY) === 0) paths.add(key.slice(REMOTE_PASSWORD_KEY.length));
     }
   } catch (err) {}
   const canonical = normalizeRemotePath(path);
-  return paths.filter((value, index) => paths.indexOf(value) === index && normalizeRemotePath(value) === canonical);
+  for (const alias of paths) {
+    if (alias !== path && normalizeRemotePath(alias) === canonical) yield alias;
+  }
 }
 
 function readRemotePassword(item) {
@@ -1128,12 +1133,16 @@ function isVirtualStoragePath(path) {
   return isRemotePath(path) || isNtfsPath(path);
 }
 
+function defaultRemotePort(protocol) {
+  return protocol === "smb" ? 445 : protocol === "ftp" ? 21 : 80;
+}
+
 function normalizeRemotePath(path) {
   return path.replace(/^(smb|ftp|webdav|dav|http):\/\/([^/]+)/, (match, scheme, authority) => {
     const protocol = scheme === "http" || scheme === "dav" ? "webdav" : scheme;
     const at = authority.lastIndexOf("@");
     const server = authority.slice(at + 1).toLowerCase().replace(/:(\d+)$/, (suffix, port) =>
-      Number(port) === (protocol === "smb" ? 445 : protocol === "ftp" ? 21 : 80) ? "" : suffix);
+      Number(port) === defaultRemotePort(protocol) ? "" : suffix);
     return protocol + "://" + authority.slice(0, at + 1) + server;
   });
 }
@@ -1161,31 +1170,120 @@ function remoteContainsPath(root, path) {
   return path === root || path.indexOf(root + "/") === 0;
 }
 
-function renderSmbConnections() {
-  smbConnectionListEl.textContent = "";
-  if (!storagePaths.length) {
-    const empty = document.createElement("div");
-    empty.className = "smb-connections-empty";
-    empty.textContent = t("smbConnectionsEmpty");
-    smbConnectionListEl.appendChild(empty);
+function pathLogin(fields) {
+  if (fields.protocol.value === "local") return "local";
+  const port = fields.port.value.trim();
+  return [fields.protocol.value, fields.host.value.trim().toLowerCase(),
+    port ? Number(port) : defaultRemotePort(fields.protocol.value), fields.username.value.trim()].join("\n");
+}
+
+// Keep copied credentials out of the form and localStorage until the new path is saved.
+const copiedPasswords = new WeakMap();
+
+function pathPasswordSource(row, login) {
+  const source = row.pathItem ? row : copiedPasswords.get(row);
+  return source && source.login === login ? source : null;
+}
+
+function pathRowPassword(row, login) {
+  const fields = row.elements;
+  if (fields.protocol.value === "local") return "";
+  if (fields.password.value) return fields.password.value;
+  const source = pathPasswordSource(row, login || pathLogin(fields));
+  if (!source) return "";
+  return row.pathItem ? readRemotePassword(row.pathItem) || "" : source.password;
+}
+
+function setPathProtocol(row) {
+  const fields = row.elements;
+  const protocol = fields.protocol.value;
+  fields.host.lastValid = fields.host.value;
+  fields.port.lastValid = fields.port.value;
+  row.classList.toggle("local", protocol === "local");
+  fields.port.placeholder = defaultRemotePort(protocol);
+  fields.username.placeholder = protocol === "ftp" ? "anonymous" : protocol === "smb" ? "Guest" : t("pathOptional");
+  fields.directory.placeholder = protocol === "local" ? "/data/homebrew" :
+    protocol === "smb" ? t("smbDirectoryHint") : "/";
+  updatePathRow(row);
+}
+
+function onPathInput(event) {
+  const field = event.target;
+  if (field.tagName !== "INPUT" || event.isComposing) return;
+  // Reject the entire edit so an invalid paste cannot silently target another server.
+  if (field.name === "host" || field.name === "port") {
+    const invalid = field.name === "host" ? /[^a-z0-9._:\[\]-]/i : /\D/;
+    if (invalid.test(field.value)) field.value = field.lastValid;
+    else field.lastValid = field.value;
   }
-  for (const item of storagePaths) {
-    const row = document.createElement("div");
-    row.className = "smb-connection-row";
-    const path = document.createElement("span");
-    path.className = "smb-connection-path";
-    path.textContent = displayPath(item.path);
-    row.appendChild(path);
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "danger";
-    remove.textContent = t("removeSmb");
-    remove.setAttribute("aria-label", remove.textContent + " " + path.textContent);
-    remove.addEventListener("click", () => removeSmbConnection(item.path));
-    row.appendChild(remove);
-    smbConnectionListEl.appendChild(row);
+  updatePathRow(field.form);
+}
+
+function updatePathRow(row, keepShares) {
+  const fields = row.elements;
+  const login = pathLogin(fields);
+  const source = pathPasswordSource(row, login);
+  fields.password.placeholder = source && (!row.pathItem || row.hasPassword) ? "••••••••" : t("pathOptional");
+  if (!keepShares && !fields.share.hidden) {
+    fields.share.hidden = true;
+    fields.share.options.length = 0;
+    fields.directory.hidden = false;
   }
-  updateButtons();
+  const action = t(shouldListShares(fields) ? "smbListShares" : "save");
+  if (fields.apply.textContent !== action) fields.apply.textContent = action;
+  const directory = fields.directory.value.trim() || fields.directory.defaultValue;
+  const loginChanged = row.login !== login && (login !== "local" || !!row.pathItem);
+  const dirty = loginChanged || directory !== row.initialDirectory ||
+    (!!fields.password.value && (!row.hasPassword || fields.password.value !== readRemotePassword(row.pathItem)));
+  row.classList.toggle("dirty", dirty);
+  fields.apply.disabled = !dirty || smbManagerBusy();
+}
+
+function fillPathRow(row, item) {
+  row.pathItem = item;
+  const fields = row.elements;
+  const path = displayPath(item.path);
+  const remote = /^(\w+):\/\/(\[[^\]]+\]|[^/:]+)(?::(\d+))?(.*)$/.exec(path);
+  row.hasPassword = !!remote && !!readRemotePassword(item);
+  fields.protocol.value = remote ? remote[1] : "local";
+  if (remote) {
+    fields.host.value = remote[2];
+    fields.port.value = remote[3] || "";
+    if (remote[1] !== "smb" || item.domain || item.user !== "Guest" || row.hasPassword) {
+      fields.username.value = (item.domain ? decodeFsText(item.domain) + "\\" : "") + decodeFsText(item.user);
+    }
+  }
+  fields.directory.value = remote ? remote[4] || fields.directory.defaultValue : path;
+  fields.discard.textContent = t("removeSmb");
+  row.login = pathLogin(fields);
+  row.initialDirectory = fields.directory.value.trim();
+  setPathProtocol(row);
+}
+
+function createPathRow() {
+  const row = pathTemplate.cloneNode(true);
+  row.removeAttribute("id");
+  row.hidden = false;
+  return row;
+}
+
+function addPathRow(source) {
+  const draft = createPathRow();
+  const fields = draft.elements;
+  draft.login = pathLogin(fields);
+  draft.initialDirectory = fields.directory.defaultValue;
+  if (source) {
+    for (const name of ["protocol", "host", "port", "username", "directory"]) {
+      fields[name].value = source.elements[name].value;
+    }
+    const login = pathLogin(source.elements);
+    const password = pathRowPassword(source, login);
+    if (password) copiedPasswords.set(draft, { login, password });
+  }
+  setPathProtocol(draft);
+  pathRows.insertBefore(draft, source ? source.nextSibling : null);
+  if (!source) smbConnectionListEl.scrollTop = smbConnectionListEl.scrollHeight;
+  (source ? fields.directory : fields.protocol).focus();
 }
 
 function showStorageError(key, error, path) {
@@ -1195,38 +1293,72 @@ function showStorageError(key, error, path) {
 }
 
 async function openSmbManager(addedPath) {
-  if (spaceNavigationLocked()) return;
-  setModalBackgroundLocked(true);
-  smbManagerOverlayEl.hidden = false;
-  renderSmbConnections();
-  smbManagerAddBtn.focus();
-  await refreshSpaces();
-  if (typeof addedPath === "string" && !smbManagerOverlayEl.hidden) {
-    const row = Array.from(smbConnectionListEl.children)
-      .find(row => row.firstChild.textContent === displayPath(addedPath));
-    if (row) smbConnectionListEl.scrollTop += row.getBoundingClientRect().top -
-      smbConnectionListEl.getBoundingClientRect().top;
+  if (spaceNavigationLocked() || openingPaths) return;
+  // Adding a favorite already refreshed the paths. Otherwise fetch before showing the panel.
+  if (typeof addedPath !== "string") {
+    const path = cwd;
+    openingPaths = true;
+    try { await refreshSpaces(false, "manage"); }
+    catch (err) { alert(err.message); return; }
+    finally { openingPaths = false; }
+    if (cwd !== path || spaceNavigationLocked()) return;
   }
+  let addedRow;
+  for (const item of storagePaths) {
+    const row = createPathRow();
+    fillPathRow(row, item);
+    pathRows.appendChild(row);
+    if (item.path === addedPath) addedRow = row;
+  }
+  smbManagerOverlayEl.hidden = false;
+  setModalBackgroundLocked(true);
+  smbConnectionListEl.scrollTop = addedRow ?
+    addedRow.getBoundingClientRect().top - pathRows.getBoundingClientRect().top : 0;
+  smbManagerAddBtn.focus();
 }
 
 function closeSmbManager() {
-  if (smbShareChoice) { smbShareChoice(null); return; }
   if (localActionBusy) return;
+  if (pathRows.querySelector(".dirty") && confirm(t("unsavedPathsConfirm")) !== true) return;
+  pathRows.textContent = "";
   smbManagerOverlayEl.hidden = true;
   setModalBackgroundLocked(false);
   manageSmbBtn.focus();
 }
 
-function smbManagerBusy() {
-  return Boolean(busy || loadingPath || !contentLoadingEl.hidden);
+function setPathActionBusy(value) {
+  localActionBusy = value;
+  setBusy(value);
 }
 
-async function removeSmbConnection(path) {
-  if (smbManagerBusy() || !confirm(t("smbRemoveConfirm", { path: displayPath(path) }))) return;
+function smbManagerBusy() {
+  return Boolean(localActionBusy || busy || loadingPath || !contentLoadingEl.hidden);
+}
+
+function updatePathButtons() {
+  const locked = smbManagerBusy();
+  smbManagerCloseBtn.disabled = localActionBusy;
+  if (smbManagerAddBtn.disabled === locked) return;
+  smbManagerAddBtn.disabled = locked;
+  for (const field of pathRows.querySelectorAll("input, select, button")) {
+    field.disabled = locked || (field.name === "apply" && !field.form.classList.contains("dirty"));
+  }
+}
+
+async function removePathRow(row) {
+  if (smbManagerBusy()) return;
+  if (!row.pathItem) {
+    if (row.classList.contains("dirty") && confirm(t("discardPathConfirm")) !== true) return;
+    row.remove();
+    smbManagerAddBtn.focus();
+    return;
+  }
+  const path = row.pathItem.path;
+  if (confirm(t("smbRemoveConfirm", { path: displayPath(path) })) !== true) return;
   try {
-    localActionBusy = true;
-    setBusy(true);
-    await apiForm("/api/storage/remove", { path: path });
+    setPathActionBusy(true);
+    await apiForm("/api/storage/remove", { path });
+    row.remove();
     if (isRemotePath(path)) {
       forgetRemotePassword(path);
       if (remoteContainsPath(path, cwd)) await load("/", undefined, true, true, "replace");
@@ -1235,55 +1367,51 @@ async function removeSmbConnection(path) {
   } catch (err) {
     showStorageError("smbRemoveFailed", err, path);
   } finally {
-    localActionBusy = false;
-    setModalBackgroundLocked(!smbManagerOverlayEl.hidden);
-    setBusy(false);
-    renderSmbConnections();
+    setPathActionBusy(false);
     smbManagerAddBtn.focus();
   }
 }
 
-function chooseSmbShare(shares) {
-  smbShareSelectEl.textContent = "";
-  for (const rawName of shares) {
-    const name = decodeFsText(rawName);
-    const option = document.createElement("option");
-    option.value = name;
-    option.textContent = name;
-    smbShareSelectEl.appendChild(option);
-  }
-  smbConnectionListEl.hidden = true;
-  smbManagerActionsEl.hidden = true;
-  smbSharePickerEl.hidden = false;
-  smbShareSelectEl.focus();
-  return new Promise(resolve => {
-    smbShareChoice = value => {
-      smbShareChoice = null;
-      smbSharePickerEl.hidden = true;
-      smbShareSelectEl.textContent = "";
-      smbConnectionListEl.hidden = false;
-      smbManagerActionsEl.hidden = false;
-      resolve(value);
-    };
-  });
+function shouldListShares(pathFields) {
+  return pathFields.protocol.value === "smb" && /^\/*$/.test(pathFields.directory.value.trim());
 }
 
-async function saveStoragePath(address, password) {
-  const data = await apiForm("/api/storage/add", { address: address, password: password });
+function chooseSmbShare(select, shares) {
+  if (!shares.length) throw new Error(t("smbNoShares"));
+  const label = t("smbChooseShare");
+  select.setAttribute("aria-label", label);
+  select.options.length = 0;
+  const prompt = new Option(label, "", true, true);
+  prompt.disabled = true;
+  select.add(prompt);
+  for (const rawName of shares) {
+    const name = decodeFsText(rawName);
+    select.add(new Option(name, "/" + name));
+  }
+  select.add(new Option(t("smbManualPath"), "manual"));
+  select.form.elements.directory.hidden = true;
+  select.hidden = false;
+}
+
+async function saveStoragePath(address, password, originalPath) {
+  const fields = { address, password };
+  if (originalPath !== undefined) fields.replace = originalPath;
+  const data = await apiForm("/api/storage/add", fields);
   if (data.duplicate) alert(t("storagePathExists"));
-  if (isRemotePath(data.path)) {
-    saveRemotePassword(data, password);
+  if (originalPath && originalPath !== data.path && isRemotePath(originalPath)) forgetRemotePassword(originalPath);
+  if (isRemotePath(data.path)) saveRemotePassword(data, password);
+  await refreshSpaces();
+  // Refresh invalidates the previous login, even when only the account changed.
+  if (remoteConnections.some(item => item.path === data.path && item.user === data.user && item.domain === data.domain)) {
     remoteReady[data.path] = Promise.resolve();
   }
-  await refreshSpaces();
   return data;
 }
 
 async function actionFavorite(item) {
   if (item.type !== "d" || spaceNavigationLocked() ||
       confirm(t("favoriteConfirm", { path: displayPath(item.path) })) !== true) return;
-  localActionBusy = true;
-  setBusy(true);
+  setPathActionBusy(true);
   let savedPath;
   try {
     let address = isSmbPath(item.path) || !isRemotePath(item.path) ? displayPath(item.path) : item.path;
@@ -1304,67 +1432,82 @@ async function actionFavorite(item) {
     if (err.code !== "smb_password_canceled") showStorageError("storageAddFailed", err, item.path);
     return;
   } finally {
-    localActionBusy = false;
-    setBusy(false);
+    setPathActionBusy(false);
   }
   await openSmbManager(savedPath);
 }
 
-async function addSmbConnection() {
+function pathFormAddress(pathFields, password) {
+  const protocol = pathFields.protocol.value;
+  let directory = pathFields.directory.value.trim();
+  if (protocol === "local") {
+    if (directory[0] !== "/") throw new Error(t("pathAbsolute"));
+    return directory;
+  }
+  let host = pathFields.host.value.trim();
+  if (/^[0-9a-f:]*:[0-9a-f:]*:[0-9a-f:.]*$/i.test(host)) host = "[" + host + "]";
+  if (host === pathFields.host.defaultValue || !/^(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])$/i.test(host)) {
+    throw new Error(t("pathInvalidHost"));
+  }
+  const port = pathFields.port.value.trim();
+  if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
+    throw new Error(t("pathInvalidPort"));
+  }
+  const user = pathFields.username.value.trim();
+  if (!user && password) throw new Error(t("pathMissingUser"));
+  // SMB accepts DOMAIN\user in the form and DOMAIN;user in the existing URL API.
+  const account = protocol === "smb" ? user.split(/[\\;]/).map(encodeURIComponent).join(";") : encodeURIComponent(user);
+  const base = protocol + "://" + (account ? account + "@" : "") + host + (port ? ":" + Number(port) : "");
+  if (protocol === "smb") {
+    directory = directory.replace(/^\/+/, "");
+    return directory ? base + "/" + directory : base;
+  }
+  if (!directory || directory === "/") return base;
+  // Preserve separators, including FTP's double slash for an absolute path.
+  return base + (directory[0] === "/" ? "" : "/") + directory.split("/").map(encodeURIComponent).join("/");
+}
+
+async function savePathRow(row) {
   if (smbManagerBusy()) return;
-  let previousInput = "smb://";
-  localActionBusy = true;
-  setBusy(true);
+  const fields = row.elements;
+  const previous = row.pathItem;
+  const protocol = fields.protocol.value;
+  let address;
+  let focus = fields.apply;
+  setPathActionBusy(true);
+  const listShares = shouldListShares(fields);
+  const timer = setTimeout(() => {
+    pathLoadingEl.textContent = t(listShares ? "smbListingShares" : "savingText");
+    pathLoadingEl.hidden = false;
+  }, LOADING_DISPLAY_DELAY);
   try {
-    while (true) {
-      const address = prompt(t("smbAddressPrompt"), previousInput);
-      if (typeof address !== "string") return;
-      const input = address.trim();
-      // Do not resubmit the same failed input when the native dialog closes.
-      if (!input || /^smb:\/\/$/i.test(input) || input === previousInput.trim()) return;
-      previousInput = address;
-      let clean = input;
-      try {
-        const authority = /^(?:smb|ftp|webdav|dav|http):\/\/([^/]+)(?:\/|$)/.exec(input);
-        let password = "";
-        if (authority && authority[1].indexOf("@") >= 0) {
-          const at = authority[1].lastIndexOf("@");
-          const credentials = authority[1].slice(0, at);
-          const colon = credentials.indexOf(":");
-          password = colon >= 0 ? decodeURIComponent(credentials.slice(colon + 1)) : askRemotePassword(input);
-          if (colon >= 0) clean = input.replace(authority[1], credentials.slice(0, colon) + "@" + authority[1].slice(at + 1));
-        }
-        if (/^smb:\/\/[^/]+\/?$/.test(clean)) {
-          let listing;
-          try {
-            listing = await apiForm("/api/smb/shares", { address: clean, password: password });
-          } catch (err) {
-            if (password || err.code !== "smb_password_required") throw err;
-            password = askRemotePassword(clean);
-            listing = await apiForm("/api/smb/shares", { address: clean, password: password });
-          }
-          if (!listing.shares.length) throw new Error(t("smbNoShares"));
-          const share = await chooseSmbShare(listing.shares);
-          if (share === null) return;
-          clean = clean.replace(/\/$/, "") + "/" + share;
-        }
-        const data = await saveStoragePath(clean, password);
-        if (!await load(data.path, undefined, true, true, "seed")) continue;
-        smbManagerOverlayEl.hidden = true;
-        return;
-      } catch (err) {
-        if (err.code === "smb_password_canceled") return;
-        if (err instanceof URIError) err.code = "storage_path_invalid";
-        showStorageError(isSmbPath(input) ? "smbConnectFailed" : "storageAddFailed", err, clean);
-      }
+    const password = pathRowPassword(row);
+    address = pathFormAddress(fields, password);
+    if (listShares) {
+      const listing = await apiForm("/api/smb/shares", { address, password });
+      chooseSmbShare(fields.share, listing.shares);
+      focus = fields.share;
+      return;
     }
+    const data = await saveStoragePath(address, password, previous ? previous.path : "");
+    row.reset();
+    copiedPasswords.delete(row);
+    fillPathRow(row, data);
+    focus = smbManagerAddBtn;
+    if (!previous || (isRemotePath(previous.path) && remoteContainsPath(previous.path, cwd))) {
+      await load(data.path, undefined, true, true, "seed");
+    }
+  } catch (err) {
+    if (listShares) {
+      updatePathRow(row);
+      focus = fields.directory;
+    }
+    showStorageError(protocol === "smb" ? "smbConnectFailed" : "storageSaveFailed", err, address);
   } finally {
-    localActionBusy = false;
-    setModalBackgroundLocked(!smbManagerOverlayEl.hidden);
-    setBusy(false);
-    if (!smbManagerOverlayEl.hidden) renderSmbConnections();
-    if (smbManagerOverlayEl.hidden) manageSmbBtn.focus();
-    else smbManagerAddBtn.focus();
+    clearTimeout(timer);
+    pathLoadingEl.hidden = true;
+    setPathActionBusy(false);
+    focus.focus();
   }
 }
 
@@ -2202,14 +2345,11 @@ function updateButtons() {
   shell.classList.toggle("quiet-loading", Boolean(loadingPath && contentLoadingEl.hidden && !busy && !modalBackgroundLocked));
   shell.classList.toggle("modal-open", modalBackgroundLocked || !overlayEl.hidden);
   versionEl.disabled = locked;
-  manageSmbBtn.disabled = spaceNavigationLocked();
-  smbManagerAddBtn.disabled = smbManagerBusy();
-  smbManagerCloseBtn.disabled = localActionBusy;
-  for (const button of smbConnectionListEl.querySelectorAll("button")) {
-    button.disabled = smbManagerBusy();
-  }
+  const navigationLocked = spaceNavigationLocked();
+  manageSmbBtn.disabled = navigationLocked;
+  if (!smbManagerOverlayEl.hidden) updatePathButtons();
   for (const select of spaceInfoEl.querySelectorAll(".space-select")) {
-    select.disabled = spaceNavigationLocked();
+    select.disabled = navigationLocked;
   }
   setActionAvailability(document.getElementById("copyBtn"), locked, items.length === 0);
   setActionAvailability(document.getElementById("moveBtn"), locked, items.length === 0);
@@ -3685,13 +3825,31 @@ pkgInfoImageEl.addEventListener("error", () => {
   }
 });
 manageSmbBtn.addEventListener("click", openSmbManager);
-smbManagerAddBtn.addEventListener("click", addSmbConnection);
+smbManagerAddBtn.addEventListener("click", () => addPathRow());
 smbManagerCloseBtn.addEventListener("click", closeSmbManager);
-document.getElementById("smbShareConnectBtn").addEventListener("click", () => {
-  if (smbShareChoice) smbShareChoice(smbShareSelectEl.value);
+pathRows.addEventListener("input", onPathInput);
+pathRows.addEventListener("compositionend", onPathInput);
+pathRows.addEventListener("change", event => {
+  const field = event.target;
+  const fields = field.form.elements;
+  if (field === fields.protocol) {
+    fields.port.value = fields.username.value = fields.password.value = "";
+    fields.directory.value = fields.directory.defaultValue;
+    setPathProtocol(field.form);
+  } else if (field === fields.share) {
+    const manual = field.value === "manual";
+    if (!manual) fields.directory.value = field.value;
+    updatePathRow(field.form, !manual);
+    if (manual) fields.directory.focus();
+  }
 });
-document.getElementById("smbShareCancelBtn").addEventListener("click", () => {
-  if (smbShareChoice) smbShareChoice(null);
+// Confirming a field on the PS5 keyboard must not submit the row.
+pathRows.addEventListener("submit", event => event.preventDefault());
+pathRows.addEventListener("click", event => {
+  const button = event.target;
+  if (button.name === "apply" && !button.disabled) savePathRow(button.form);
+  if (button.name === "duplicate") addPathRow(button.form);
+  if (button.name === "discard") removePathRow(button.form);
 });
 permissionCancelBtn.addEventListener("click", requestClosePermissionDialog);
 permissionApplyBtn.addEventListener("click", applyPermissionMode);
@@ -3739,6 +3897,10 @@ window.addEventListener("popstate", event => {
     }
     if (!aboutOverlayEl.hidden) {
       closeAbout();
+      return;
+    }
+    if (!smbManagerOverlayEl.hidden) {
+      closeSmbManager();
       return;
     }
     if (!textEditorOverlayEl.hidden) {
@@ -3794,7 +3956,7 @@ document.addEventListener("keydown", event => {
   const tabOverlay = !settingsOverlayEl.hidden ? settingsOverlayEl :
     !aboutOverlayEl.hidden ? aboutOverlayEl : !smbManagerOverlayEl.hidden ? smbManagerOverlayEl : null;
   if (tabOverlay && (event.key === "Tab" || event.keyCode === 9)) {
-    const buttons = Array.from(tabOverlay.querySelectorAll("select, input:not(:disabled), button:not(:disabled)"))
+    const buttons = Array.from(tabOverlay.querySelectorAll("select:not(:disabled), input:not(:disabled), button:not(:disabled)"))
       .filter(button => button.offsetParent !== null);
     if (!buttons.length) { event.preventDefault(); return; }
     const first = buttons[0];
@@ -3950,7 +4112,7 @@ async function init() {
   readSavedSort();
   updateSortHeaders();
   cwd = historyPath() || readSavedPath();
-  await refreshSpaces(false, true);
+  await refreshSpaces(false, "initial");
   taskRefreshPath = cwd;
   seedHistoryPath(cwd);
   if (initLoadingEl) initLoadingEl.hidden = true;

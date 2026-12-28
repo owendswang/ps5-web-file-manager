@@ -1157,43 +1157,37 @@ input[type="checkbox"] {
   flex-direction: column;
 }
 
-.smb-connection-list {
-  margin: 20px 0;
+.smb-manager-panel {
+  position: relative;
+  width: 1440px;
+  padding: 28px 0;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
-.smb-connection-list,
+.smb-manager-panel .content-loading {
+  top: 0;
+}
+
+/* Keep the list flush with the panel without negative margins on PS5 WebKit. */
+.smb-manager-panel > * {
+  padding: 0 28px;
+}
+
+.smb-connection-list {
+  margin: 16px 0 22px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .about-content {
   overflow-y: auto;
-  min-height: 0;
   padding: 0 12px;
-}
-
-.about-content {
+  min-height: 0;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   color: #c9d3dc;
   margin: 20px 0 40px 0;
-}
-
-.smb-connection-row {
-  display: flex;
-  align-items: center;
-  padding: 12px 0;
-  border-bottom: 1px solid #2d343d;
-}
-
-.smb-connection-path {
-  flex: 1 1 0;
-  min-width: 0;
-  color: #c9d3dc;
-  overflow-wrap: break-word;
-  word-break: break-all;
-}
-
-.smb-connection-row button {
-  flex: 0 0 auto;
-  margin-left: 16px;
-  padding: 6px 12px;
 }
 
 .smb-connections-empty {
@@ -1201,25 +1195,92 @@ input[type="checkbox"] {
   color: #8f9aa5;
 }
 
+#pathRows:not(:empty) + .smb-connections-empty {
+  display: none;
+}
+
 .smb-manager-panel .permission-actions,
 .about-panel .permission-actions {
   flex: 0 0 auto;
 }
 
-#smbSharePicker {
-  margin-top: 20px;
+.path-head, .path-form {
+  display: grid;
+  grid-template-columns: 136px 1.35fr 82px 1fr 1fr 1.875fr 260px;
+  grid-gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid #2d343d;
+  color: #aab4be;
+  font-size: 17px;
 }
 
-#smbShareSelect {
+.path-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #15191e;
+}
+
+.path-form label, .path-directory {
+  min-width: 0;
+}
+
+.path-form label > span,
+.path-form.local .path-host,
+.path-form.local .path-host + label,
+.path-form.local .path-account {
+  display: none;
+}
+
+.path-form.local .path-directory {
+  grid-column: 2 / 7;
+}
+
+.path-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-gap: inherit;
+}
+
+.path-form input, .path-form select, .path-form button {
+  min-width: 0;
+  height: 44px;
+}
+
+.path-form button {
+  min-height: 0;
+  padding: 0 3px;
+  font-size: inherit;
+  line-height: 1.1;
+}
+
+.smb-manager-panel button:disabled:not([name="apply"]),
+.path-form.dirty button:disabled,
+.path-form input:disabled,
+.path-form select:disabled {
+  opacity: 1;
+}
+
+.path-form input,
+.path-form select {
   display: block;
   width: 100%;
-  margin-top: 12px;
   padding: 8px 10px;
   border: 1px solid #46515f;
   border-radius: 6px;
   background: #20262d;
   color: #edf0f2;
   font: inherit;
+}
+
+.path-form input::placeholder {
+  color: #96a3af;
+}
+
+.path-form input:focus,
+.path-form select:focus {
+  outline: none;
+  border-color: #78b7ff;
 }
 
 .permission-path {
@@ -1622,6 +1683,35 @@ input[type="checkbox"] {
   background: #8a929b;
 }
 
+@media (max-width: 1199px) {
+  .path-head {
+    display: none;
+  }
+
+  .path-form {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    font-size: 16px;
+    line-height: 20px;
+  }
+
+  .path-form label > span {
+    display: block;
+    margin-bottom: 4px;
+  }
+
+  .path-host, .path-account {
+    grid-column: span 2;
+  }
+
+  .path-form .path-directory, .path-actions {
+    grid-column: 1 / -1;
+  }
+
+  .path-form.local .path-directory {
+    grid-column: 2 / -1;
+  }
+}
+
 @media (max-width: 900px) {
   .pkg-info-panel {
     width: 760px;
@@ -1838,6 +1928,40 @@ input[type="checkbox"] {
   .permission-panel {
     max-width: calc(100vw - 36px);
     padding: 18px;
+  }
+
+  .smb-manager-panel {
+    max-height: calc(100vh - 36px);
+    padding: 18px 0;
+  }
+
+  .smb-manager-panel > * {
+    padding: 0 18px;
+  }
+
+  .smb-connection-list {
+    margin: 6px 0 12px;
+  }
+
+  .path-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-gap: 8px;
+  }
+
+  .path-form input, .path-form select, .path-form button {
+    height: 40px;
+  }
+
+  .path-form input, .path-form select {
+    padding: 0 6px;
+  }
+
+  .path-host, .path-account {
+    grid-column: auto;
+  }
+
+  .path-form.local .path-directory, .path-account + .path-account {
+    grid-column: 1 / -1;
   }
 
   .parent-nav-button {

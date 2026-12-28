@@ -121,20 +121,17 @@ On startup the payload registers a `PS5 Web File Manager` web shortcut in the Me
 
 ### Remote paths
 
-In **Manage Paths → Add Path**, enter a directory URL:
+In **Manage Paths**, edit a row or click **Add Path** for a new one. Choose a protocol, enter the server IP or hostname and click **Save**. Leave the port blank for the default. Enter usernames and passwords as written.
 
-| Protocol | Without credentials | With credentials |
+| Protocol | Default port | Folder example |
 | --- | --- | --- |
-| SMB | `smb://server/share/folder` | `smb://user:password@server/share/folder` |
-| FTP | `ftp://server/folder` | `ftp://user:password@server/folder` |
-| WebDAV | `webdav://server:8080/folder` | `webdav://user:password@server:8080/folder` |
+| SMB | 445 | `Games/PS5` or leave blank to list shares |
+| FTP | 21 | `/Games` |
+| WebDAV | 80 | `/dav/Games` |
 
-- Replace `server` with an IP address or hostname. Use `/` separators and specify `:port` when needed.
-- WebDAV also accepts `http://` and `dav://`. FTPS and HTTPS/TLS are not supported.
-- Without credentials requires guest/anonymous access. Use `user@server` to enter the password separately.
-- Paths and accounts are saved on the PS5; passwords are saved only in the browser's local storage and removed when the corresponding path is removed from that browser.
-- SMB paths include a share name; `smb://server/` can list shares if the server allows it.
-- Percent-encode special characters in usernames/passwords: `@` → `%40`, `:` → `%3A`, `%` → `%25`.
+- Leave both login fields blank for guest or anonymous access. For SMB domains, use `DOMAIN\user`.
+- Paths and usernames are saved on the PS5. Passwords are saved only in the current browser.
+- FTPS and HTTPS/TLS are not supported.
 
 ## Notes
 
