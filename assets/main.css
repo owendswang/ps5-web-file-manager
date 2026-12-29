@@ -196,6 +196,44 @@ body {
   .ps5-browser .space-add::before {
     margin-top: 2px;
   }
+
+  .space-steps {
+    /* 34px guide + 6px to the select + 10px to the button, including the existing 14px/16px. */
+    margin: 0 34px 0 36px;
+  }
+
+  .space-steps::before,
+  .space-steps::after {
+    content: "";
+    position: absolute;
+    box-sizing: border-box;
+    top: 5px;
+    width: 34px;
+    height: 20px;
+    border-radius: 4px;
+    background-color: #bdc0c2;
+    background-repeat: no-repeat;
+    /* Keep the original lettering and draw a 9 × 10px triangle beside it. */
+    background-clip: content-box, padding-box, padding-box;
+    background-size: auto, 9px 5px, 9px 5px;
+    pointer-events: none;
+  }
+
+  .space-steps::before {
+    left: -40px;
+    padding: 2px 3px 2px 14px;
+    background-image: url("/icon-key-l1.png"), linear-gradient(to bottom right, transparent 45%, #4e4e4e 55%),
+      linear-gradient(to top right, transparent 45%, #4e4e4e 55%);
+    background-position: 10px center, 3px 5px, 3px 10px;
+  }
+
+  .space-steps::after {
+    right: -40px;
+    padding: 2px 14px 2px 3px;
+    background-image: url("/icon-key-r1.png"), linear-gradient(to bottom left, transparent 45%, #4e4e4e 55%),
+      linear-gradient(to top left, transparent 45%, #4e4e4e 55%);
+    background-position: -2px center, 22px 5px, 22px 10px;
+  }
 }
 
 .space-select:hover:not(:disabled) + .space-value,

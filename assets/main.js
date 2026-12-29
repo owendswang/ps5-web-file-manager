@@ -16,8 +16,7 @@ let taskRefreshPath = "/";
 let hoverPaused = false;
 let hoverResumeTimer = 0;
 let hoveredRow = null;
-let squareHeld = false;
-let l1Held = false;
+const heldShortcuts = new Set();
 // null stops selection without accepting another keydown until Square is released.
 let squareChecked = null;
 let loadingPath = null;
@@ -316,11 +315,8 @@ function applyStaticText() {
   document.documentElement.classList.toggle("ps5-browser", isPlayStationBrowser());
   if (ps5Shortcuts) {
     document.documentElement.classList.add("ps5-keys");
-    for (const { button, key } of Object.values(ps5Shortcuts)) {
-      const icon = createIcon("key-" + key);
-      icon.className = "key-guide";
-      button.insertBefore(icon, button.firstChild);
-    }
+    bindShortcut("F1", refreshBtn);
+    renderClipboard();
   }
   fullscreenBtn.hidden = !isPlayStationBrowser();
   updateFullscreenButton();
@@ -997,6 +993,8 @@ async function refreshSpaces(rescan, mode) {
       }
     }
     select.selectedIndex = currentIndex;
+    // A local bookmark displays its parent disk but keeps its own place when stepping.
+    if (ps5Shortcuts) select.stepIndex = spaces.findIndex(item => item.path === cwd);
     select.addEventListener("change", async () => {
       if (!select.value || spaceNavigationLocked()) {
         select.selectedIndex = currentIndex;
@@ -1012,6 +1010,7 @@ async function refreshSpaces(rescan, mode) {
       fitSpaceOptions();
     });
     spaceInfoEl.innerHTML = "";
+    spaceInfoEl.classList.toggle("space-steps", !!ps5Shortcuts && select.length > 1);
     if (select.options.length) {
       spaceInfoEl.appendChild(select);
       const value = document.createElement("span");
@@ -2315,6 +2314,10 @@ function renderClipboard() {
   const locked = backgroundInteractionLocked();
   pasteBtn.hidden = !hasClipboard;
   clearClipboardBtn.hidden = !hasClipboard;
+  if (ps5Shortcuts) {
+    bindShortcut("F7", hasClipboard ? pasteBtn : fileButtons.copy);
+    bindShortcut("F8", hasClipboard ? clearClipboardBtn : fileButtons.move);
+  }
   if (!hasClipboard) {
     pasteVerbEl.textContent = t("paste");
     pasteNameEl.textContent = "";
@@ -2367,7 +2370,8 @@ function singleSelected() {
 function updateSelectionButtons(locked = backgroundInteractionLocked()) {
   const items = selectedEntries();
   for (const op in fileButtons) {
-    setActionAvailability(fileButtons[op], locked, op === "rename" ? items.length !== 1 : items.length === 0);
+    const canUsePointer = ps5Shortcuts && !clipboard && (op === "copy" || op === "move");
+    setActionAvailability(fileButtons[op], locked, op === "rename" ? items.length !== 1 : !items.length && !canUsePointer);
   }
   const visibleCount = visibleEntries().length;
   selectAllEl.checked = visibleCount > 0 && items.length === visibleCount;
@@ -2556,11 +2560,9 @@ function applySquareSelection(row) {
 }
 
 function releaseShortcuts(key) {
-  if (!key || key === "F2") {
-    squareHeld = false;
-    squareChecked = null;
-  }
-  if (!key || key === "F5") l1Held = false;
+  if (key) heldShortcuts.delete(key);
+  else heldShortcuts.clear();
+  if (!key || key === "F2") squareChecked = null;
 }
 
 function resetSelection(updateVisibleRows = true) {
@@ -2587,12 +2589,21 @@ for (const op of Object.keys(FILE_ACTIONS)) {
 }
 
 const ps5Shortcuts = /PlayStation\s*5\b/i.test(navigator.userAgent) ? {
-  F1: { button: refreshBtn, key: "triangle" },
-  F5: { button: clearClipboardBtn, key: "l1" },
-  F6: { button: pasteBtn, key: "r1" },
-  F7: { button: fileButtons.copy, key: "l2" },
-  F8: { button: fileButtons.move, key: "r2" }
+  F1: { key: "triangle" },
+  F7: { key: "l2" },
+  F8: { key: "r2" }
 } : null;
+
+function bindShortcut(code, button) {
+  const shortcut = ps5Shortcuts[code];
+  if (shortcut.button === button) return;
+  if (!shortcut.icon) {
+    shortcut.icon = createIcon("key-" + shortcut.key);
+    shortcut.icon.className = "key-guide";
+  }
+  button.insertBefore(shortcut.icon, button.firstChild);
+  shortcut.button = button;
+}
 
 function fillRowTools(row) {
   if (!row.fileItem) return;
@@ -4091,31 +4102,46 @@ if (ps5Shortcuts) {
 
 function handlePs5Shortcut(event) {
   const key = ps5Key(event);
-  // PS5 can repeat keydown without event.repeat. A held L1 must not go Back.
-  if ((key === "F2" && squareHeld) || (key === "F5" && l1Held)) {
+  // PS5 can repeat keydown without event.repeat, even after the target changes.
+  if (heldShortcuts.has(key)) {
     event.preventDefault();
     return true;
   }
+  const step = key === "F5" ? -1 : key === "F6" ? 1 : 0;
   const shortcut = ps5Shortcuts[key];
-  const button = key === "F2" ? hoveredRow && hoveredRow.querySelector("input") :
+  const button = step ? document.getElementById("spaceSelect") :
+    key === "F2" ? hoveredRow && hoveredRow.querySelector("input") :
     shortcut && shortcut.button;
-  // L1 also clears a selection before the clipboard buttons appear.
-  if (button === clearClipboardBtn) {
-    if (!clipboard && !selected.size) return false;
-  } else if (!button || button.hidden || (button.disabled && button !== refreshBtn)) return false;
+  if (!button || button.hidden || (step && button.length < 2)) return false;
+  // Avoid browser Back/Forward while a previous path switch is still loading.
+  if (step && loadingPath) {
+    heldShortcuts.add(key);
+    event.preventDefault();
+    return true;
+  }
+  if (button.disabled && button !== refreshBtn) return false;
   // Always suppress Triangle's full-page reload, even while Refresh is disabled.
   if (button !== refreshBtn && (backgroundInteractionLocked() ||
       /^(SELECT|TEXTAREA)$/.test(event.target.tagName) ||
       (event.target.tagName === "INPUT" && event.target.type !== "checkbox"))) return false;
   event.preventDefault();
   if (!event.repeat && initLoadingEl.hidden) {
-    if (button === clearClipboardBtn) {
-      l1Held = true;
-      cancelSelection();
+    if (button !== refreshBtn) heldShortcuts.add(key);
+    if (step) {
+      const index = button.stepIndex >= 0 ? button.stepIndex : button.selectedIndex;
+      button.stepIndex = index < 0 ? (step > 0 ? 0 : button.length - 1) :
+        (index + step + button.length) % button.length;
+      button.selectedIndex = button.stepIndex;
+      button.dispatchEvent(new Event("change"));
     } else if (key === "F2") {
-      squareHeld = true;
       squareChecked = !button.checked;
       applySquareSelection(hoveredRow);
+    } else if (!selected.size && (button === fileButtons.copy || button === fileButtons.move)) {
+      const row = hoveredRow;
+      if (row) {
+        row.classList.replace("square-hint", "show-checkbox");
+        runRowAction(row, button === fileButtons.copy ? actionCopy : actionMove);
+      }
     } else button.click();
   }
   return true;
