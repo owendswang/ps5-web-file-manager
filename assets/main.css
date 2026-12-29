@@ -889,6 +889,7 @@ tr.selected {
   height: 78px;
   min-height: 78px;
   width: 100%;
+  user-select: none;
   display: flex;
   align-items: center;
   justify-content: center;

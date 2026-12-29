@@ -5,6 +5,7 @@ let listWindow = null;
 // A null value marks a requested path whose size cell is no longer visible.
 const folderSizeButtons = new Map();
 let selected = new Set();
+let selectionAnchor = null;
 let focusedPath = null;
 let trackedTask = null;
 let busy = false;
@@ -16,6 +17,7 @@ let taskRefreshPath = "/";
 let hoverPaused = false;
 let hoverResumeTimer = 0;
 let hoveredRow = null;
+let listX = -1, listY = -1;
 const heldShortcuts = new Set();
 // null stops selection without accepting another keydown until Square is released.
 let squareChecked = null;
@@ -55,7 +57,7 @@ const SORT_KEY = "ps5-web-file-mgr:list-sort";
 const ARCHIVE_PASSWORD_KEY = "ps5-web-file-mgr:archive-password";
 const LOADING_DISPLAY_DELAY = 250;
 const TASK_OVERLAY_DISPLAY_DELAY = 1200;
-const SELECT_ALL_LOADING_THRESHOLD = 1000;
+const LIST_WINDOW_THRESHOLD = 1000;
 const ROW_BATCH = 16;
 const EXTRACT_NAME_LIMIT = 48;
 const ARCHIVE_FILE_RE = /\.(7z|001|zip|zipx|rar|arj|bz2|bzip2|tbz2?|cab|gz|gzip|tgz|tpz|lzh|lha|tar|xz|txz|z|taz|zst|tzst|xar|xip|cpio|lzma|pmd)$/i;
@@ -345,6 +347,13 @@ function showContentLoading(text) {
   contentLoadingEl.hidden = false;
   contentEl.classList.add("loading");
   updateButtons();
+}
+
+// Synchronous work blocks timers. Check elapsed time before the next phase.
+function showProcessingIfSlow(start) {
+  if (performance.now() - start < LOADING_DISPLAY_DELAY) return false;
+  showContentLoading(t("processing"));
+  return true;
 }
 
 function startContentLoadingTimer() {
@@ -1613,14 +1622,29 @@ function isSpecialDirectory(item) {
   return Boolean(specialStoragePaths[item.path]);
 }
 
-function itemTypeLabel(item) {
-  if (item.type === "d") return t("dir");
-  if (isPkgPackage(item)) return "PKG";
-  if (isElfFile(item)) return "ELF";
-  if (isSupportedArchive(item)) return t("archiveFile");
-  if (isPreviewableImage(item)) return t("image");
-  if (isEditableText(item)) return t("textFile");
-  return t("file");
+const fileTypes = {};
+
+function initFileTypes() {
+  const labels = {
+    folder: t("dir"), pkg: "PKG", elf: "ELF", archive: t("archiveFile"),
+    image: t("image"), file: t("textFile"), generic: t("file")
+  };
+  // Preserve the localized column order without comparing labels on every sort.
+  Object.keys(labels).sort((a, b) => compareText(labels[a], labels[b])).forEach((icon, order) => {
+    fileTypes[icon] = { icon, label: labels[icon], order };
+  });
+}
+
+function itemType(item) {
+  if (!item.fileType) {
+    item.fileType = item.type === "d" ? fileTypes.folder :
+      isPkgPackage(item) ? fileTypes.pkg :
+      isElfFile(item) ? fileTypes.elf :
+      isSupportedArchive(item) ? fileTypes.archive :
+      isPreviewableImage(item) ? fileTypes.image :
+      isEditableText(item) ? fileTypes.file : fileTypes.generic;
+  }
+  return item.fileType;
 }
 
 async function queuePkgInstall(items) {
@@ -2260,7 +2284,7 @@ function compareEntries(a, b) {
 
   let result = 0;
   if (sortKey === "name") result = compareText(displayName(a), displayName(b));
-  else if (sortKey === "type") result = compareText(itemTypeLabel(a), itemTypeLabel(b));
+  else if (sortKey === "type") result = itemType(a).order - itemType(b).order;
   else if (sortKey === "size") {
     const aSize = entrySize(a);
     const bSize = entrySize(b);
@@ -2430,15 +2454,15 @@ function updateSortHeaders() {
   }
 }
 
-async function updateListRows(count, update) {
-  const useLoading = count >= SELECT_ALL_LOADING_THRESHOLD;
-  if (useLoading) {
-    showContentLoading(t("processing"));
-    await nextPaint();
-  }
+async function updateListRows(prepare, update) {
   clearHoverPath();
+  selectionAnchor = null;
   squareChecked = null;
+  const start = performance.now();
+  prepare();
+  const useLoading = showProcessingIfSlow(start);
   try {
+    if (useLoading) await nextPaint();
     update();
   } finally {
     if (useLoading) hideContentLoading();
@@ -2460,11 +2484,10 @@ async function setSort(key) {
   }
   saveSort();
   updateSortHeaders();
-  return updateListRows(entries.length, sortRows);
+  return updateListRows(() => entries.sort(compareEntries), renderSortedRows);
 }
 
-function sortRows() {
-  entries.sort(compareEntries);
+function renderSortedRows() {
   if (listWindow) return render();
   // Keep the existing controls and any in-flight folder size requests.
   const rows = new Map();
@@ -2488,18 +2511,19 @@ function focusRow(row) {
 }
 
 function hoverRow(target) {
-  if (hoverPaused || backgroundInteractionLocked()) return;
+  if (backgroundInteractionLocked()) return;
   const row = findRowFromTarget(target);
   if (ps5Shortcuts && squareChecked === null && row && !row.classList.contains("show-checkbox")) {
     row.classList.toggle("square-hint", !row.cells[0].contains(target));
   }
   if (hoveredRow === row) return;
+  const previous = hoveredRow;
   clearHoverPath();
   hoveredRow = row;
   if (hoveredRow) {
     fillRowTools(hoveredRow);
     hoveredRow.classList.add("hovered");
-    if (squareChecked !== null) applySquareSelection(hoveredRow);
+    if (squareChecked !== null) applySquareSelection(row, previous);
   }
 }
 
@@ -2553,10 +2577,39 @@ function selectRow(row, checked) {
   updateSelectionButtons();
 }
 
-function applySquareSelection(row) {
+// A range can span rows that have scrolled out of the DOM.
+function selectRange(items, first, last, checked) {
+  for (let i = first; i <= last; i++) {
+    if (checked) selected.add(items[i].path);
+    else selected.delete(items[i].path);
+  }
+}
+
+function syncRowSelection() {
+  for (const row of filesEl.rows) {
+    if (!row.fileItem) continue;
+    const value = selected.has(row.fileItem.path);
+    if (row.classList.contains("selected") !== value) setRowChecked(row, value);
+  }
+}
+
+function selectBetween(from, to, checked) {
+  const items = listWindow ? listWindow.items : visibleEntries();
+  const a = items.indexOf(from);
+  const b = items.indexOf(to);
+  if (a < 0 || b < 0) return;
+  selectRange(items, Math.min(a, b), Math.max(a, b), checked);
+  syncRowSelection();
+}
+
+function applySquareSelection(row, previous) {
   row.classList.remove("square-hint");
   row.classList.add("show-checkbox");
-  if (selected.has(row.fileItem.path) !== squareChecked) selectRow(row, squareChecked);
+  if (previous && previous.nextElementSibling !== row && previous.previousElementSibling !== row) {
+    // A fast scroll may skip rows or replace the entire rendered window.
+    selectBetween(previous.fileItem, row.fileItem, squareChecked);
+    updateSelectionButtons();
+  } else if (selected.has(row.fileItem.path) !== squareChecked) selectRow(row, squareChecked);
 }
 
 function releaseShortcuts(key) {
@@ -2566,6 +2619,7 @@ function releaseShortcuts(key) {
 }
 
 function resetSelection(updateVisibleRows = true) {
+  selectionAnchor = null;
   if (selected.size && updateVisibleRows) {
     for (const row of filesEl.querySelectorAll("tr.selected")) setRowChecked(row, false);
   }
@@ -2688,9 +2742,9 @@ function showFolderCount(button, count) {
 
 function reorderMeasuredFolder(row, path) {
   if (sortKey !== "size") return;
-  if (listWindow) return sortRows();
-  if (row.parentNode !== filesEl) return;
+  if (!listWindow && row.parentNode !== filesEl) return;
   entries.sort(compareEntries);
+  if (listWindow) return render();
   const index = visibleEntries().findIndex(item => item.path === path);
   const previous = row.sectionRowIndex;
   if (index >= 0 && index !== previous) {
@@ -2804,12 +2858,8 @@ function buildRows(items, start, end) {
     nameText.className = "name-text";
     nameText.textContent = displayName(item);
     nameBtn.title = displayPath(item.path);
-    const iconImg = createIcon(item.type === "d" ? "folder" :
-      isPkgPackage(item) ? "pkg" :
-      isElfFile(item) ? "elf" :
-      isSupportedArchive(item) ? "archive" :
-      isPreviewableImage(item) ? "image" :
-      isEditableText(item) ? "file" : "generic");
+    const type = itemType(item);
+    const iconImg = createIcon(type.icon);
     iconImg.className = "icon" + (isSpecialDirectory(item) ? " special-folder-icon" : "");
     nameBtn.appendChild(iconImg);
     nameBtn.appendChild(nameText);
@@ -2838,7 +2888,7 @@ function buildRows(items, start, end) {
       tr,
       selectTd,
       nameTd,
-      classCell("type-col", itemTypeLabel(item)),
+      classCell("type-col", type.label),
       sizeCell(item, locked),
       classCell("time-col", formatTime(item.mtime)),
       modeTd
@@ -2904,8 +2954,7 @@ function render(fromTop = false) {
     });
     if (clearedSize && sortKey === "size") entries.sort(compareEntries);
   }
-  // Keep native Find and keyboard traversal over the full list on desktop.
-  const windowed = isPlayStationBrowser() && visible.length >= SELECT_ALL_LOADING_THRESHOLD;
+  const windowed = visible.length >= LIST_WINDOW_THRESHOLD;
   const scroll = windowed && !fromTop ? contentEl.scrollTop : 0;
   filesEl.innerHTML = "";
   listWindow = null;
@@ -2992,7 +3041,7 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
     folderSizeButtons.clear();
     for (const item of entries) item.displayName = decodeFsText(item.name);
     entries.sort(compareEntries);
-    selected.clear();
+    resetSelection(false);
     focusedPath = null;
     render(shouldScrollTop);
     if (shouldScrollTop) resetScrollTop();
@@ -3114,9 +3163,9 @@ function validatePasteTarget() {
         ok: false,
         path: targetPath,
         message: t("removeConflictFirst", {
-          existingType: itemTypeLabel(existing),
+          existingType: itemType(existing).label,
           label: clipboard.op === "move" ? t("move") : t("copy"),
-          sourceType: itemTypeLabel(item)
+          sourceType: itemType(item).label
         })
       };
     }
@@ -3654,25 +3703,25 @@ async function uploadFileRequest(taskId, file, rel, overwrite, index, offset) {
 
 async function uploadFiles(files, relativeNames) {
   if (backgroundInteractionLocked() || !files.length) return;
-  const useLoading = files.length >= SELECT_ALL_LOADING_THRESHOLD;
-  let list;
+  const start = performance.now();
+  const list = Array.prototype.slice.call(files);
+  let useLoading = false;
   let rels = [];
   let sizes = [];
   let total = 0;
   let conflicts = [];
 
-  if (useLoading) {
-    showContentLoading(t("processing"));
-    await nextPaint();
-  }
   try {
-    list = Array.prototype.slice.call(files);
     for (let i = 0; i < list.length; i++) {
       const file = list[i];
       rels.push(relativeNames ? relativeNames[i] : uploadRelativeName(file));
       const modified = uploadModified(file);
       sizes.push(String(file.size || 0) + (modified ? ":" + modified : ""));
       total += Number(file.size || 0);
+      if (!useLoading && showProcessingIfSlow(start)) {
+        useLoading = true;
+        await nextPaint();
+      }
     }
     conflicts = uploadConflicts(rels);
   } finally {
@@ -3953,7 +4002,7 @@ nameFilterBtn.addEventListener("click", event => {
     if (!value) return;
     nameFilter = value;
   }
-  selected.clear();
+  resetSelection(false);
   updateNameFilterButton();
   render(true);
   resetScrollTop();
@@ -4109,6 +4158,7 @@ function handlePs5Shortcut(event) {
   }
   const step = key === "F5" ? -1 : key === "F6" ? 1 : 0;
   const shortcut = ps5Shortcuts[key];
+  if (key === "F2" && !hoveredRow && listX >= 0) hoverRow(document.elementFromPoint(listX, listY));
   const button = step ? document.getElementById("spaceSelect") :
     key === "F2" ? hoveredRow && hoveredRow.querySelector("input") :
     shortcut && shortcut.button;
@@ -4137,7 +4187,8 @@ function handlePs5Shortcut(event) {
       squareChecked = !button.checked;
       applySquareSelection(hoveredRow);
     } else if (!selected.size && (button === fileButtons.copy || button === fileButtons.move)) {
-      const row = hoveredRow;
+      // Scrolling can recycle the row under a stationary pointer.
+      const row = listX >= 0 && findRowFromTarget(document.elementFromPoint(listX, listY));
       if (row) {
         row.classList.replace("square-hint", "show-checkbox");
         runRowAction(row, button === fileButtons.copy ? actionCopy : actionMove);
@@ -4149,6 +4200,19 @@ function handlePs5Shortcut(event) {
 
 document.addEventListener("keydown", event => {
   if (ps5Shortcuts && event.cancelable && handlePs5Shortcut(event)) return;
+  if (listWindow && !isPlayStationBrowser() && !backgroundInteractionLocked()) {
+    if ((event.ctrlKey || event.metaKey) && (event.key === "f" || event.key === "F")) {
+      // Let native Find search the entire directory on demand.
+      const { items, top, bottom, start, end } = listWindow;
+      filesEl.replaceChild(buildRows(items, 0, start), top);
+      filesEl.replaceChild(buildRows(items, end, items.length), bottom);
+      listWindow = null;
+    } else if (event.key === "Tab" && event.target === (event.shiftKey ? versionEl : nameFilterBtn)) {
+      // Enter at the first or last item even after scrolling to the middle.
+      contentEl.scrollTop = event.shiftKey ? contentEl.scrollHeight : 0;
+      updateListWindow();
+    }
+  }
   if (event.key === "Tab" || event.keyCode === 9 ||
       (event.keyCode >= 37 && event.keyCode <= 40)) {
     document.body.classList.add("keyboard-navigation");
@@ -4229,11 +4293,29 @@ filesEl.addEventListener("change", event => {
     return;
   }
   const row = findRowFromTarget(event.target);
-  if (row && event.target.type === "checkbox") selectRow(row, event.target.checked);
+  if (row && event.target.type === "checkbox") {
+    if (!isPlayStationBrowser()) selectionAnchor = row.fileItem;
+    selectRow(row, event.target.checked);
+  }
 });
 filesEl.addEventListener("click", event => {
   if (busy || loadingPath) {
     event.preventDefault();
+    return;
+  }
+  if (event.shiftKey && event.target.closest(".select-hit")) {
+    if (isPlayStationBrowser() || backgroundInteractionLocked()) return;
+    const row = findRowFromTarget(event.target);
+    if (!row) return;
+    // Firefox does not forward Shift-clicks on the label to its checkbox.
+    const shiftLabel = event.target.type !== "checkbox";
+    const checked = shiftLabel ? !selected.has(row.fileItem.path) : event.target.checked;
+    if (selectionAnchor) selectBetween(selectionAnchor, row.fileItem, checked);
+    if (shiftLabel) {
+      event.preventDefault();
+      selectionAnchor = row.fileItem;
+      selectRow(row, checked);
+    }
     return;
   }
   const target = event.target.closest("button");
@@ -4275,23 +4357,33 @@ selectAllEl.addEventListener("change", async () => {
     return;
   }
   const checked = selectAllEl.checked;
-  const visible = visibleEntries();
-  await updateListRows(visible.length, () => {
-    if (!checked) return resetSelection();
-    selected.clear();
-    for (const item of visible) selected.add(item.path);
-    for (const row of filesEl.rows) if (row.fileItem) setRowChecked(row, true);
-  });
+  await updateListRows(() => {
+    if (!checked) return selected.clear();
+    const visible = visibleEntries();
+    selectRange(visible, 0, visible.length - 1, true);
+  }, syncRowSelection);
 });
 contentEl.addEventListener("mousemove", event => {
   document.body.classList.remove("keyboard-navigation");
-  hoverRow(event.target);
+  if (ps5Shortcuts) {
+    listX = event.clientX;
+    listY = event.clientY;
+  }
+  if (!hoverPaused || squareChecked !== null) hoverRow(event.target);
 });
-contentEl.addEventListener("mouseleave", () => hoverRow(null));
+contentEl.addEventListener("mouseleave", () => {
+  listX = -1;
+  clearHoverPath();
+});
 contentEl.addEventListener("scroll", () => {
+  updateListWindow();
+  if (squareChecked !== null && listX >= 0) {
+    // Scrolling under a stationary pointer does not reliably fire mousemove.
+    hoverRow(document.elementFromPoint(listX, listY));
+    return;
+  }
   hoverPaused = true;
   clearHoverPath();
-  updateListWindow();
   clearTimeout(hoverResumeTimer);
   hoverResumeTimer = setTimeout(() => {
     hoverPaused = false;
@@ -4300,6 +4392,7 @@ contentEl.addEventListener("scroll", () => {
 
 async function init() {
   await loadLanguage();
+  initFileTypes();
   applyStaticText();
   readSavedSort();
   updateSortHeaders();
