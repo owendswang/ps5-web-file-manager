@@ -27,6 +27,7 @@ PS5 web file manager payload. It runs an HTTP UI starting at port `8888`, regist
 - Copy, move, delete, rename, create files, and create folders.
 - Edit UTF-8 text files up to 1 MiB using the built-in plain text editor.
 - Multi-select operations.
+- On desktop, click a checkbox, then Shift-click another to select or clear a range.
 - Browse SMB, FTP and WebDAV servers through **Manage Paths**, alongside local folder shortcuts.
 - Read/write USB NTFS partitions through WFM.
 - Copy/move by choosing sources first, then pasting or moving them into the current folder.
@@ -118,6 +119,15 @@ http://${PS5_IP_ADDRESS}:8888/
 ```
 
 On startup the payload registers a `PS5 Web File Manager` web shortcut in the Media category. Missing launcher files are written; existing icons and names are preserved. Only the loopback URL in `param.json` is updated to the actual listen port, including fallback ports such as `8889`.
+
+### PS5 controller shortcuts
+
+| Button | Action |
+| --- | --- |
+| △ | Refresh the file list and storage information |
+| □ | Toggle the row under the pointer. Hold while moving or scrolling to select or clear more rows. |
+| L1 / R1 | Switch to the previous or next path in the dropdown |
+| L2 / R2 | Copy or move the selection, or the item under the pointer if nothing is selected. Press L2 to paste or R2 to cancel. |
 
 ### Remote paths
 
