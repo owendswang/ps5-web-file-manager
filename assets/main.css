@@ -828,6 +828,11 @@ tr {
   height: 78px;
 }
 
+.list-spacer td {
+  padding: 0;
+  border: 0;
+}
+
 thead tr {
   height: 78px;
   cursor: default;

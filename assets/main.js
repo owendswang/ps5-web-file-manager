@@ -1,6 +1,7 @@
 let cwd = "/";
 let rewindingRootHistory = false;
 let entries = [];
+let listWindow = null;
 // A null value marks a requested path whose size cell is no longer visible.
 const folderSizeButtons = new Map();
 let selected = new Set();
@@ -56,6 +57,7 @@ const ARCHIVE_PASSWORD_KEY = "ps5-web-file-mgr:archive-password";
 const LOADING_DISPLAY_DELAY = 250;
 const TASK_OVERLAY_DISPLAY_DELAY = 1200;
 const SELECT_ALL_LOADING_THRESHOLD = 1000;
+const ROW_BATCH = 16;
 const EXTRACT_NAME_LIMIT = 48;
 const ARCHIVE_FILE_RE = /\.(7z|001|zip|zipx|rar|arj|bz2|bzip2|tbz2?|cab|gz|gzip|tgz|tpz|lzh|lha|tar|xz|txz|z|taz|zst|tzst|xar|xip|cpio|lzma|pmd)$/i;
 const ARCHIVE_COMPOUND_SUFFIX_RE = /\.(tar\.(?:gz|bz2|xz|zst)|tbz2?|tgz|tpz|txz|taz|tzst)$/i;
@@ -353,13 +355,14 @@ function startContentLoadingTimer() {
   if (!contentLoadingEl.hidden || directoryLoadingTimer) return;
   directoryLoadingTimer = setTimeout(() => {
     directoryLoadingTimer = 0;
-    showContentLoading();
+    if (contentLoadingEl.hidden) showContentLoading();
   }, LOADING_DISPLAY_DELAY);
 }
 
 function hideContentLoading() {
   clearTimeout(directoryLoadingTimer);
   directoryLoadingTimer = 0;
+  if (contentLoadingEl.hidden) return;
   contentEl.classList.toggle("loading", modalBackgroundLocked);
   contentLoadingEl.hidden = true;
   updateButtons();
@@ -1554,7 +1557,7 @@ function visibleEntries() {
 }
 
 function selectedEntries() {
-  return entries.filter(item => selected.has(item.path));
+  return selected.size ? entries.filter(item => selected.has(item.path)) : [];
 }
 
 function pathJoin(dir, name) {
@@ -2176,6 +2179,12 @@ function resetScrollTop() {
 }
 
 function revealPathInList(path) {
+  if (listWindow) {
+    const index = listWindow.items.findIndex(item => item.path === path);
+    if (index < 0) return;
+    contentEl.scrollTop = index * listWindow.height;
+    updateListWindow();
+  }
   const row = filesEl.querySelector("tr[data-path=\"" + cssEscape(path) + "\"]");
   if (!row) return;
 
@@ -2452,6 +2461,7 @@ async function setSort(key) {
 
 function sortRows() {
   entries.sort(compareEntries);
+  if (listWindow) return render();
   // Keep the existing controls and any in-flight folder size requests.
   const rows = new Map();
   for (const row of filesEl.rows) rows.set(row.fileItem, row);
@@ -2585,6 +2595,7 @@ const ps5Shortcuts = /PlayStation\s*5\b/i.test(navigator.userAgent) ? {
 } : null;
 
 function fillRowTools(row) {
+  if (!row.fileItem) return;
   const tools = row.querySelector(".row-tools");
   if (tools.firstChild) return;
   const name = displayName(row.fileItem);
@@ -2665,7 +2676,9 @@ function showFolderCount(button, count) {
 }
 
 function reorderMeasuredFolder(row, path) {
-  if (sortKey !== "size" || row.parentNode !== filesEl) return;
+  if (sortKey !== "size") return;
+  if (listWindow) return sortRows();
+  if (row.parentNode !== filesEl) return;
   entries.sort(compareEntries);
   const index = visibleEntries().findIndex(item => item.path === path);
   const previous = row.sectionRowIndex;
@@ -2729,7 +2742,7 @@ async function measureFolder(button, path) {
   }
 }
 
-function sizeCell(item) {
+function sizeCell(item, locked) {
   if (item.type !== "d") return classCell("size-col", formatSize(item.size));
   const old = folderSizeButtons.get(item.path);
   if (old) return old.parentNode;
@@ -2738,6 +2751,7 @@ function sizeCell(item) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "size-action";
+  button.disabled = locked;
   button.setAttribute("aria-label", t("folderSize") + " " + displayName(item));
   if (folderSizeButtons.has(item.path)) lockFolderSize(button, item.path);
   td.appendChild(button);
@@ -2745,13 +2759,12 @@ function sizeCell(item) {
   return td;
 }
 
-function render() {
-  hoveredRow = null;
-  squareChecked = null;
-  const visible = visibleEntries();
+function buildRows(items, start, end) {
   const fragment = document.createDocumentFragment();
+  const locked = backgroundInteractionLocked();
 
-  for (const item of visible) {
+  for (let i = start; i < end; i++) {
+    const item = items[i];
     const tr = document.createElement("tr");
     tr.fileItem = item;
     tr.dataset.path = item.path;
@@ -2766,6 +2779,7 @@ function render() {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.checked = selected.has(item.path);
+    checkbox.disabled = locked;
     label.appendChild(checkbox);
     selectTd.appendChild(label);
 
@@ -2774,6 +2788,7 @@ function render() {
     const nameBtn = document.createElement("button");
     nameBtn.className = "row-action";
     nameBtn.type = "button";
+    nameBtn.disabled = locked;
     const nameText = document.createElement("span");
     nameText.className = "name-text";
     nameText.textContent = displayName(item);
@@ -2805,7 +2820,7 @@ function render() {
     modeBtn.textContent = virtualStorage ? "—" : permissionModeText(item.mode);
     modeBtn.title = ntfs ? t("ntfsPermissions") : virtualStorage ? t("smbPermissions") : t("permissionChangeTitle", { name: displayName(item) });
     modeBtn.setAttribute("aria-label", modeBtn.title);
-    modeBtn.disabled = virtualStorage || busy || Boolean(loadingPath);
+    setActionAvailability(modeBtn, locked, virtualStorage);
     modeTd.appendChild(modeBtn);
 
     appendChildren(
@@ -2813,24 +2828,91 @@ function render() {
       selectTd,
       nameTd,
       classCell("type-col", itemTypeLabel(item)),
-      sizeCell(item),
+      sizeCell(item, locked),
       classCell("time-col", formatTime(item.mtime)),
       modeTd
     );
     if (touchRowTools.matches) fillRowTools(tr);
     fragment.appendChild(tr);
   }
-  // Visible cells have already moved to the fragment.
-  let clearedSize = false;
-  folderSizeButtons.forEach((button, path) => {
-    if (button && filesEl.contains(button)) {
-      if (resetFolderSize(button)) clearedSize = true;
-      folderSizeButtons.set(path, null);
-    }
-  });
-  if (clearedSize && sortKey === "size") entries.sort(compareEntries);
+  return fragment;
+}
+
+function listSpacer() {
+  const row = filesEl.insertRow();
+  row.className = "list-spacer";
+  row.setAttribute("aria-hidden", "true");
+  row.insertCell().colSpan = 6;
+  return row;
+}
+
+// Keep the overlapping rows in place so scrolling preserves focus and pending size requests.
+function updateListWindow(scrollTop) {
+  if (!listWindow) return;
+  const { items, height, top, bottom } = listWindow;
+  const page = Math.ceil(contentEl.clientHeight / height);
+  if (scrollTop === undefined) scrollTop = contentEl.scrollTop;
+  const first = Math.max(0, Math.min(Math.floor(scrollTop / height), items.length - page));
+  const block = Math.floor(first / ROW_BATCH) * ROW_BATCH;
+  const start = Math.max(0, block - ROW_BATCH);
+  const end = Math.min(items.length, block + page + 2 * ROW_BATCH);
+  if (start === listWindow.start && end === listWindow.end) return;
+
+  let left = listWindow.start;
+  let right = listWindow.end;
+  while (left < start && left < right) {
+    filesEl.removeChild(top.nextSibling);
+    left++;
+  }
+  while (right > end && right > left) {
+    filesEl.removeChild(bottom.previousSibling);
+    right--;
+  }
+  if (left === right) left = right = start;
+  if (left > start) filesEl.insertBefore(buildRows(items, start, left), top.nextSibling);
+  if (right < end) filesEl.insertBefore(buildRows(items, right, end), bottom);
+  top.style.height = start * height + "px";
+  bottom.style.height = (items.length - end) * height + "px";
+  listWindow.start = start;
+  listWindow.end = end;
+}
+
+function render(fromTop = false) {
+  hoveredRow = null;
+  squareChecked = null;
+  const visible = visibleEntries();
+  // Filtering removes a measurement. Scrolling it out of view does not.
+  if (nameFilter && folderSizeButtons.size) {
+    const paths = new Set(visible.map(item => item.path));
+    let clearedSize = false;
+    folderSizeButtons.forEach((button, path) => {
+      if (button && !paths.has(path)) {
+        if (resetFolderSize(button)) clearedSize = true;
+        folderSizeButtons.set(path, null);
+      }
+    });
+    if (clearedSize && sortKey === "size") entries.sort(compareEntries);
+  }
+  // Keep native Find and keyboard traversal over the full list on desktop.
+  const windowed = isPlayStationBrowser() && visible.length >= SELECT_ALL_LOADING_THRESHOLD;
+  const scroll = windowed && !fromTop ? contentEl.scrollTop : 0;
   filesEl.innerHTML = "";
-  filesEl.appendChild(fragment);
+  listWindow = null;
+  if (windowed) {
+    const top = listSpacer();
+    filesEl.appendChild(buildRows(visible, 0, 1));
+    const height = filesEl.lastElementChild.getBoundingClientRect().height;
+    if (height > 0) {
+      listWindow = { items: visible, height, top, bottom: listSpacer(), start: 0, end: 1 };
+      updateListWindow(scroll);
+      contentEl.scrollTop = scroll;
+    } else {
+      top.remove();
+      filesEl.appendChild(buildRows(visible, 1, visible.length));
+    }
+  } else {
+    filesEl.appendChild(buildRows(visible, 0, visible.length));
+  }
   emptyEl.hidden = visible.length !== 0;
   emptyEl.textContent = entries.length ? t("noMatches") : t("empty");
   updateButtons();
@@ -2879,13 +2961,7 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
   updateButtons();
   startContentLoadingTimer();
   try {
-    let data;
-    try {
-      data = await api("/api/list", { path });
-    } finally {
-      // The capacity request keeps navigation locked without covering the list.
-      hideContentLoading();
-    }
+    const data = await api("/api/list", { path });
     if (cwd !== data.path && nameFilter) {
       nameFilter = "";
       updateNameFilterButton();
@@ -2907,12 +2983,15 @@ async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
     entries.sort(compareEntries);
     selected.clear();
     focusedPath = null;
-    render();
+    render(shouldScrollTop);
     if (shouldScrollTop) resetScrollTop();
+    // Capacity refresh keeps navigation locked without covering the new list.
+    hideContentLoading();
     storageRemoved = await refreshSpaces(rescan);
     setStatus(t("totalItems", { count: entries.length }));
     return true;
   } catch (err) {
+    hideContentLoading();
     if (reorderOnFailure) {
       entries.sort(compareEntries);
       render();
@@ -3865,7 +3944,7 @@ nameFilterBtn.addEventListener("click", event => {
   }
   selected.clear();
   updateNameFilterButton();
-  render();
+  render(true);
   resetScrollTop();
 });
 textEditorCloseBtn.addEventListener("click", requestCloseTextEditor);
@@ -3919,6 +3998,7 @@ permissionModeEl.addEventListener("input", () => {
 permissionModeEl.addEventListener("change", validatePermissionMode);
 for (const checkbox of permissionChecks) checkbox.addEventListener("change", syncPermissionMode);
 window.addEventListener("resize", () => {
+  if (listWindow) render();
   fitSpaceOptions();
   renderAddressPath();
   renderSinglePermissionPath();
@@ -4169,13 +4249,12 @@ selectAllEl.addEventListener("change", async () => {
     return;
   }
   const checked = selectAllEl.checked;
-  await updateListRows(filesEl.rows.length, () => {
+  const visible = visibleEntries();
+  await updateListRows(visible.length, () => {
     if (!checked) return resetSelection();
     selected.clear();
-    for (const row of filesEl.rows) {
-      selected.add(row.fileItem.path);
-      setRowChecked(row, true);
-    }
+    for (const item of visible) selected.add(item.path);
+    for (const row of filesEl.rows) if (row.fileItem) setRowChecked(row, true);
   });
 });
 contentEl.addEventListener("mousemove", event => {
@@ -4186,6 +4265,7 @@ contentEl.addEventListener("mouseleave", () => hoverRow(null));
 contentEl.addEventListener("scroll", () => {
   hoverPaused = true;
   clearHoverPath();
+  updateListWindow();
   clearTimeout(hoverResumeTimer);
   hoverResumeTimer = setTimeout(() => {
     hoverPaused = false;
