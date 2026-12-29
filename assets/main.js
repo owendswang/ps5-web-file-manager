@@ -53,6 +53,7 @@ const remotePasswords = {};
 const remoteReady = {};
 
 const LAST_PATH_KEY = "ps5-web-file-mgr:last-path";
+const PASTE_TASK_KEY = "ps5-web-file-mgr:paste-task";
 const SORT_KEY = "ps5-web-file-mgr:list-sort";
 const ARCHIVE_PASSWORD_KEY = "ps5-web-file-mgr:archive-password";
 const LOADING_DISPLAY_DELAY = 250;
@@ -650,6 +651,9 @@ function requestTaskCancel(id) {
 }
 
 function clearTrackedTask() {
+  if (trackedTask && trackedTask.fromClipboard) {
+    try { sessionStorage.removeItem(PASTE_TASK_KEY); } catch (err) {}
+  }
   if (trackedTask && trackedTask.op === "download" && downloadFrame) {
     downloadFrame.parentNode.removeChild(downloadFrame);
     downloadFrame = null;
@@ -1067,8 +1071,7 @@ function readRemotePassword(item) {
       try { value = JSON.parse(localStorage.getItem(REMOTE_PASSWORD_KEY + path)); } catch (err) {}
     }
     if (value && value.user === item.user && value.domain === item.domain && typeof value.password === "string") {
-      if (path !== item.path) {
-        saveRemotePassword(item, value.password);
+      if (path !== item.path && saveRemotePassword(item, value.password, true)) {
         delete remotePasswords[path];
         try { localStorage.removeItem(REMOTE_PASSWORD_KEY + path); } catch (err) {}
       }
@@ -1078,10 +1081,16 @@ function readRemotePassword(item) {
   return null;
 }
 
-function saveRemotePassword(item, password) {
+function saveRemotePassword(item, password, migrating = false) {
   const value = { user: item.user, domain: item.domain, password: password };
   remotePasswords[item.path] = value;
-  try { localStorage.setItem(REMOTE_PASSWORD_KEY + item.path, JSON.stringify(value)); } catch (err) {}
+  try {
+    localStorage.setItem(REMOTE_PASSWORD_KEY + item.path, JSON.stringify(value));
+    return true;
+  } catch (err) {
+    if (password && !migrating) alert(t("remotePasswordNotSaved"));
+    return false;
+  }
 }
 
 function forgetRemotePassword(path) {
@@ -1103,7 +1112,8 @@ function askRemotePassword(path) {
 }
 
 async function unlockRemote(item) {
-  let password = readRemotePassword(item);
+  const saved = readRemotePassword(item);
+  let password = saved;
   const guest = /^(guest|anonymous)$/i.test(item.user || "Guest");
   if (password === null && !guest) password = askRemotePassword(item.path);
   let data;
@@ -1118,7 +1128,7 @@ async function unlockRemote(item) {
     password = askRemotePassword(item.path);
     data = await apiForm("/api/storage/connect", { address: item.path, password });
   }
-  saveRemotePassword(data, password || "");
+  if (saved === null) saveRemotePassword(data, password || "");
 }
 
 async function ensureRemotePaths(values) {
@@ -2734,9 +2744,13 @@ function formatFolderCount(count) {
   return unit ? Math.floor(count / (scale / 10)) / 10 + UNIT_PREFIXES[unit] : String(count);
 }
 
-function showFolderCount(button, count) {
-  button.textContent = count === 1 && L.folderSingleFile ? t("folderSingleFile") :
+function fileCountText(count) {
+  return count === 1 && L.folderSingleFile ? t("folderSingleFile") :
     t("folderCountProgress", { count: formatFolderCount(count) });
+}
+
+function showFolderCount(button, count) {
+  button.textContent = fileCountText(count);
   button.parentNode.title = t("folderFiles", { count });
 }
 
@@ -3306,6 +3320,8 @@ async function actionPaste() {
     pendingOverlayLabel = "";
     setStatus(t("taskCreated", { label }));
     trackTask(data.task_id, op, true);
+    // Remember only the initiating tab's task, never the user's resume decision.
+    try { sessionStorage.setItem(PASTE_TASK_KEY, data.task_id + ":" + data.created_at); } catch (err) {}
     clearSelection(false);
     await pollTasks();
   } catch (err) {
@@ -3341,18 +3357,21 @@ function renderTasks(tasks) {
   if (!hasActive) return;
 
   const task = active;
+  const byItems = !task.total && task.copy_items > 0;
   const total = Number(task.total || 0);
   const done = Number(task.done || 0);
+  const showItems = byItems || (!done && task.copied_items > 0);
   const speed = Number(task.speed || 0);
   const isDelete = task.op === "delete";
   const isDownload = task.op === "download";
   const isChmod = task.op === "chmod";
   const isExtract = task.op === "extract";
   const isPreparing = (task.op === "copy" || task.op === "move" ||
-    isChmod || isExtract) && task.state === "running" && done === 0;
+    isChmod || isExtract) && task.state === "running" && !done && !showItems;
   const isFinishing = !isDelete && !isDownload && !isExtract &&
-    task.state === "running" && total > 0 && done >= total;
-  let pct = total > 0 ? Math.min(100, Math.floor(done * 100 / total)) : 0;
+    task.state === "running" && (byItems ? task.copied_items >= task.copy_items : total > 0 && done >= total);
+  let pct = byItems ? Math.floor(task.copied_items * 100 / task.copy_items) :
+    total > 0 ? Math.min(100, Math.floor(done * 100 / total)) : 0;
   if (!isDownload && task.state === "running" && pct >= 100) pct = 99;
   const div = document.createElement("div");
   div.className = "task " + task.state;
@@ -3395,8 +3414,11 @@ function renderTasks(tasks) {
   bar.style.width = isDelete ? "0" : pct + "%";
   const progressText = document.createElement("div");
   progressText.className = "progress-text";
-  progressText.textContent = isDownload ? (total ? pct + "%" : t("preparing")) :
+  progressText.textContent = task.resume_pending ? t("resumeWaiting") :
+    task.scanned_files ? t("preparing") + " · " + fileCountText(task.scanned_files) :
+    isDownload ? (total ? pct + "%" : t("preparing")) :
     isPreparing ? t("preparing") : isFinishing ? t("finishing") :
+    showItems ? task.copied_items + " / " + t("countItems", { count: task.copy_items }) :
     total ? pct + "%" : stateLabel(task.state);
   appendChildren(progress, bar, progressText);
 
@@ -3448,6 +3470,16 @@ async function pollTasksOnce() {
     const completion = data.completion;
     if (lastCompletionId === null) {
       lastCompletionId = completion ? completion.id : 0;
+      // Task IDs start over on backend restart. Match the creation time too.
+      if (!trackedTask) {
+        try {
+          const saved = sessionStorage.getItem(PASTE_TASK_KEY);
+          const task = saved && fileTasks.find(item => (item.op === "copy" || item.op === "move") &&
+            !isTerminalTask(item) && saved === item.id + ":" + item.created_at);
+          if (task) trackTask(task.id, task.op, true);
+          else if (saved) sessionStorage.removeItem(PASTE_TASK_KEY);
+        } catch (err) {}
+      }
     }
     const wasBusy = busy;
     const wasTaskBusy = Boolean(trackedTask || pendingOverlayText ||

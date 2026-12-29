@@ -58,6 +58,8 @@ typedef struct file_task {
   int extract_attached;
   size_t file_count;
   size_t dir_count;
+  size_t copy_items;
+  _Atomic size_t progress_count; /* Files scanned, then files and directories copied. */
   size_t upload_completed;
   unsigned int chmod_mode;
   int recursive;

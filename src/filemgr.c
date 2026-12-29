@@ -198,6 +198,10 @@ static void
 task_set_total(file_task_t *task, unsigned long long total) {
   pthread_mutex_lock(&g_tasks_lock);
   task->total = total;
+  if(task->op == TASK_COPY || task->op == TASK_MOVE) {
+    task->copy_items = task->file_count + task->dir_count;
+    task->progress_count = 0;
+  }
   task->updated_at = time(NULL);
   pthread_mutex_unlock(&g_tasks_lock);
 }
@@ -377,6 +381,10 @@ count_entry(path_count_t *count, file_task_t *task, const char *path, const char
         count->reused += transfer_partial_size(part, st.st_size);
     }
     count->files++;
+    // file_count includes only completed source trees. Publish the current walk
+    // separately so task polling never reads the worker's unfinished totals.
+    if(task && (task->op == TASK_COPY || task->op == TASK_MOVE))
+      task->progress_count = task->file_count + count->files;
   }
   return 0;
 }
@@ -842,18 +850,21 @@ done:
 static int
 copy_path(file_task_t *task, const char *src, const char *dst) {
   struct stat st;
+  int ret;
 
   if(lstat(src, &st)) {
     return -1;
   }
   if(S_ISDIR(st.st_mode)) {
-    return copy_dir(task, src, dst);
+    ret = copy_dir(task, src, dst);
+  } else if(S_ISREG(st.st_mode)) {
+    ret = copy_file(task, src, dst);
+  } else {
+    errno = ENOTSUP;
+    return -1;
   }
-  if(S_ISREG(st.st_mode)) {
-    return copy_file(task, src, dst);
-  }
-  errno = ENOTSUP;
-  return -1;
+  if(!ret && task->copy_items) task->progress_count++;
+  return ret;
 }
 
 static int move_requires_copy(const char *src, const char *target);
@@ -1493,13 +1504,15 @@ create_task_response(struct MHD_Connection *conn, task_op_t op,
   g_tasks = task;
   pthread_mutex_unlock(&g_tasks_lock);
 
+  strbuf_printf(&b, "{\"ok\":true,\"task_id\":%lu,\"created_at\":%lld}",
+                task->id, (long long)task->created_at);
+
   if(pthread_create(&task->thread, NULL, task_worker, task)) {
     task_update(task, TASK_FAILED, NULL, 0, "pthread_create failed");
   } else {
     pthread_detach(task->thread);
   }
 
-  strbuf_printf(&b, "{\"ok\":true,\"task_id\":%lu}", task->id);
   return send_buffer(conn, MHD_HTTP_OK, b.data, "application/json");
 }
 
@@ -1545,6 +1558,13 @@ api_tasks(struct MHD_Connection *conn) {
                   task->id, task_op_name(task->op), task_state_name(task->state));
     if(task->resume_pending && !task->resume_action && !task->cancel_requested)
       strbuf_append(&b, "\"resume_pending\":true,");
+    if(task->state == TASK_RUNNING) {
+      size_t count = task->progress_count;
+      if(task->copy_items)
+        strbuf_printf(&b, "\"copy_items\":%zu,\"copied_items\":%zu,", task->copy_items, count);
+      else if(count)
+        strbuf_printf(&b, "\"scanned_files\":%zu,", count);
+    }
     if(task->range_fallback) strbuf_append(&b, "\"range_fallback\":true,");
     strbuf_append(&b, "\"src\":");
     json_escape(&b, task->src);
