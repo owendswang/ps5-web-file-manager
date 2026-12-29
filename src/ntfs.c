@@ -110,6 +110,10 @@ static void forget_volume_state(usb_volume_t *v) {
 #endif
 }
 
+static int ensure_capacity(ntfs_volume *volume) {
+  return NVolFreeSpaceKnown(volume) || !ntfs_volume_get_free_space(volume);
+}
+
 static void remember_capacity(usb_volume_t *v) {
   if(v->volume && NVolFreeSpaceKnown(v->volume)) {
     v->free_bytes=(uint64_t)v->volume->free_clusters*v->volume->cluster_size;
@@ -682,7 +686,7 @@ int usbntfs_statvfs(const char *path,struct statvfs *st) {
   pthread_mutex_lock(&lock);
   const char *rel; usb_volume_t *v=get_volume(path,&rel);
   int result=-1;
-  if(v && (NVolFreeSpaceKnown(v->volume) || !ntfs_volume_get_free_space(v->volume))) {
+  if(v && ensure_capacity(v->volume)) {
     memset(st,0,sizeof(*st)); st->f_bsize=st->f_frsize=v->volume->cluster_size;
     st->f_blocks=v->volume->nr_clusters; st->f_bfree=st->f_bavail=v->volume->free_clusters;
     st->f_namemax=255; result=0;
@@ -700,9 +704,11 @@ void usbntfs_spaces(strbuf_t *b,const char *current,int *first,int rescan) {
     if(!v->present || (v->format_error && strcmp(v->format_error,"ntfs_encrypted")))continue;
     if(!v->format_error && !v->volume && (!v->write_checked || rescan)) {
       /* Listing storage must not open an unvisited partition for writing. */
-      ntfs_volume *probe=inspect_volume(v);
-      if(probe)ntfs_umount(probe,FALSE);
+      v->volume=inspect_volume(v);
+      if(!b && v->volume)ensure_capacity(v->volume);
+      close_volume(v);
     }
+    if(!b)continue;
     const char *read_only_code=v->format_error?NULL:v->read_only_code;
     remember_capacity(v);
     if(!*first)strbuf_append(b,",");

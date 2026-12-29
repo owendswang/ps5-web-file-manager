@@ -7,6 +7,7 @@ enum MHD_Result filemgr_api_request(struct MHD_Connection *conn,
                                     const char *body, size_t body_size);
 enum MHD_Result filemgr_fs_request(struct MHD_Connection *conn);
 enum MHD_Result filemgr_pkg_source_request(struct MHD_Connection *conn, const char *url, const char *method);
+void filemgr_preload_spaces(void);
 void filemgr_recover_extract_tasks(void);
 
 int filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx);

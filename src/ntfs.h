@@ -15,6 +15,7 @@ static inline int usbntfs_enabled(void) { return 1; }
 #endif
 int usbntfs_path(const char *path);
 int usbntfs_fd(int fd);
+/* NULL output preloads capacity during the startup read-only inspection. */
 void usbntfs_spaces(strbuf_t *json, const char *current, int *first, int rescan);
 int usbntfs_present(const char *path);
 void usbntfs_reap_idle(void);

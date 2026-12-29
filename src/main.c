@@ -150,6 +150,7 @@ main(int argc, char **argv) {
 #if WFM_SETTINGS
   settings_load();
 #endif
+  filemgr_preload_spaces();
   filemgr_recover_extract_tasks();
 
   signal(SIGPIPE, SIG_IGN);

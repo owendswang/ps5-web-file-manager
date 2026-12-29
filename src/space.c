@@ -1,3 +1,4 @@
+#include "filemgr.h"
 #include "filemgr_internal.h"
 
 #include <limits.h>
@@ -60,13 +61,14 @@ static struct native_space {
 };
 static pthread_mutex_t native_space_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Without an HTTP response, warm every mounted local disk once at startup. */
 static void
-append_native_spaces(strbuf_t *json, const char *current, int *first) {
+local_spaces(strbuf_t *json, const char *current, int *first, int rescan) {
   enum { count = sizeof(mounts) / sizeof(mounts[0]) };
   struct stat devices[count];
   int present[count];
   size_t selected = count;
-  int native = !wfm_path_virtual(current);
+  int native = json && !wfm_path_virtual(current);
 
   pthread_mutex_lock(&native_space_lock);
   for(size_t i = 0; i < count; i++) {
@@ -89,7 +91,7 @@ append_native_spaces(strbuf_t *json, const char *current, int *first) {
     }
     if(item->device != devices[i].st_dev) item->known = 0;
     item->device = devices[i].st_dev;
-    if(i == measure) {
+    if(!json || i == measure) {
       struct statvfs vfs;
       if(!statvfs(item->path, &vfs)) {
         unsigned long block_size = vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize;
@@ -98,6 +100,7 @@ append_native_spaces(strbuf_t *json, const char *current, int *first) {
         item->known = 1;
       }
     }
+    if(!json) continue;
     if(!*first) strbuf_append(json, ",");
     *first = 0;
     strbuf_append(json, "{\"label_key\":");
@@ -109,6 +112,13 @@ append_native_spaces(strbuf_t *json, const char *current, int *first) {
                   item->known ? item->total_bytes : 0, i == selected ? "true" : "false");
   }
   pthread_mutex_unlock(&native_space_lock);
+  usbntfs_spaces(json, current, first, rescan);
+}
+
+void
+filemgr_preload_spaces(void) {
+  local_spaces(NULL, NULL, NULL, 0);
+  storage_preload_local_paths();
 }
 
 enum MHD_Result
@@ -120,8 +130,7 @@ api_space(struct MHD_Connection *conn) {
   int first = 1;
 
   strbuf_append(&b, "{\"ok\":true,\"spaces\":[");
-  append_native_spaces(&b, current, &first);
-  usbntfs_spaces(&b, current, &first, refresh);
+  local_spaces(&b, current, &first, refresh);
   smb_append_spaces(&b, current, &first, refresh);
   free(current);
   strbuf_append(&b, "]}");

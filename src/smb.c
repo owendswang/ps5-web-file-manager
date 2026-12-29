@@ -482,6 +482,17 @@ static void local_space(saved_smb_t *saved) {
   else set_space(saved, vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize, vfs.f_bavail, vfs.f_blocks);
 }
 
+/* Before workers start. NTFS bookmarks share the volume's read-only probe. */
+void storage_preload_local_paths(void) {
+  pthread_once(&config_once, load_config);
+  for(size_t i = 0; i < connection_count; i++) {
+    saved_smb_t *saved = &connections[i];
+    if(saved->address.path[0] != '/' || usbntfs_path(saved->address.path)) continue;
+    local_space(saved);
+    saved->checked_at = time(NULL);
+  }
+}
+
 /* A reachable directory can have unknown capacity (-1). Only 0 means unavailable. */
 static void net_space(saved_smb_t *saved) {
   struct statvfs vfs;
