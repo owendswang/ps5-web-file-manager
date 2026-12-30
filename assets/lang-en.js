@@ -168,7 +168,7 @@ window.WFM_LANG = {
   pathMissingUser: "Enter a username with the password.",
   smbDirectoryHint: "Share/folder",
   smbListShares: "List Shares",
-  smbListingShares: "Listing shares...",
+  smbListingShares: "Listing...",
   smbChooseShare: "Choose a shared folder",
   smbManualPath: "Enter folder manually",
   smbNoShares: "No shares listed. Enter the share name in Folder.",

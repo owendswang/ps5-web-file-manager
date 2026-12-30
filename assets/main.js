@@ -35,6 +35,7 @@ let textEditorPath = null;
 let textEditorVersion = null;
 let textEditorOriginal = "";
 let textEditorBusy = false;
+let textEditorChanged = false;
 let permissionItems = [];
 let permissionOriginal = "";
 let permissionBusy = false;
@@ -86,7 +87,6 @@ const smbManagerAddBtn = document.getElementById("smbManagerAddBtn");
 const smbManagerCloseBtn = document.getElementById("smbManagerCloseBtn");
 const pathTemplate = document.getElementById("pathForm");
 const pathRows = document.getElementById("pathRows");
-const pathLoadingEl = document.getElementById("pathLoading");
 let openingPaths = false;
 let remoteConnections = [];
 let storagePaths = [];
@@ -125,7 +125,6 @@ let browserLayoutPending = false;
 const textEditorOverlayEl = document.getElementById("textEditorOverlay");
 const textEditorPathEl = document.getElementById("textEditorPath");
 const textEditorEl = document.getElementById("textEditor");
-const textEditorStatusEl = document.getElementById("textEditorStatus");
 const textEditorCloseBtn = document.getElementById("textEditorCloseBtn");
 const textEditorSaveBtn = document.getElementById("textEditorSaveBtn");
 const newTextBtn = document.getElementById("newTextBtn");
@@ -1279,8 +1278,8 @@ function updatePathRow(row, keepShares) {
     fields.share.options.length = 0;
     fields.directory.hidden = false;
   }
-  const action = t(shouldListShares(fields) ? "smbListShares" : "save");
-  if (fields.apply.textContent !== action) fields.apply.textContent = action;
+  const action = pathActionLabel(fields);
+  if (!localActionBusy && fields.apply.textContent !== action) fields.apply.textContent = action;
   const directory = fields.directory.value.trim() || fields.directory.defaultValue;
   const loginChanged = row.login !== login && (login !== "local" || !!row.pathItem);
   const dirty = loginChanged || directory !== row.initialDirectory ||
@@ -1461,6 +1460,10 @@ function shouldListShares(pathFields) {
   return pathFields.protocol.value === "smb" && /^\/*$/.test(pathFields.directory.value.trim());
 }
 
+function pathActionLabel(fields) {
+  return t(shouldListShares(fields) ? "smbListShares" : "save");
+}
+
 function chooseSmbShare(select, shares) {
   if (!shares.length) throw new Error(t("smbNoShares"));
   select.setAttribute("aria-label", t("smbChooseShare"));
@@ -1568,10 +1571,7 @@ async function savePathRow(row) {
   let focus = fields.apply;
   setPathActionBusy(true);
   const listShares = shouldListShares(fields);
-  const timer = setTimeout(() => {
-    pathLoadingEl.textContent = t(listShares ? "smbListingShares" : "savingText");
-    pathLoadingEl.hidden = false;
-  }, LOADING_DISPLAY_DELAY);
+  fields.apply.textContent = t(listShares ? "smbListingShares" : "savingText");
   try {
     const password = pathRowPassword(row);
     address = pathFormAddress(fields, password);
@@ -1598,8 +1598,7 @@ async function savePathRow(row) {
     }
     showStorageError(protocol === "smb" ? "smbConnectFailed" : "storageSaveFailed", err, address);
   } finally {
-    clearTimeout(timer);
-    pathLoadingEl.hidden = true;
+    fields.apply.textContent = pathActionLabel(fields);
     setPathActionBusy(false);
     focus.focus();
   }
@@ -2090,24 +2089,29 @@ async function applyPermissionMode() {
   }
 }
 
-function setTextEditorBusy(value, status) {
-  textEditorBusy = value;
-  textEditorEl.disabled = value;
-  textEditorCloseBtn.disabled = value;
-  textEditorSaveBtn.disabled = value;
-  textEditorStatusEl.textContent = status || "";
+function setTextEditorBusy(status) {
+  textEditorBusy = Boolean(status);
+  textEditorEl.disabled = textEditorBusy;
+  textEditorCloseBtn.disabled = textEditorBusy;
+  textEditorSaveBtn.disabled = textEditorBusy;
+  textEditorSaveBtn.textContent = t(status || "save");
 }
 
-function closeTextEditor() {
+async function closeTextEditor() {
   if (textEditorBusy) return;
+  // A newly created empty file already exists even if the user discards edits.
+  if (textEditorChanged) {
+    setTextEditorBusy("readDir");
+    await load(cwd, false, true);
+    setTextEditorBusy();
+    textEditorChanged = false;
+  }
   textEditorOverlayEl.hidden = true;
   setModalBackgroundLocked(false);
   textEditorPath = null;
   textEditorVersion = null;
   textEditorOriginal = "";
   textEditorEl.value = "";
-  textEditorStatusEl.textContent = "";
-  return load(cwd, false, true);
 }
 
 function requestCloseTextEditor() {
@@ -2126,7 +2130,7 @@ function showTextEditor(item, text, version) {
   textEditorEl.value = text;
   textEditorOriginal = textEditorEl.value;
   textEditorOverlayEl.hidden = false;
-  setTextEditorBusy(false, "");
+  setTextEditorBusy();
   textEditorEl.focus();
 }
 
@@ -2140,19 +2144,16 @@ async function openTextEditor(item) {
   textEditorPathEl.title = displayPath(item.path);
   textEditorEl.value = "";
   textEditorOverlayEl.hidden = false;
-  setTextEditorBusy(true, t("loadingText"));
+  setTextEditorBusy("loadingText");
   try {
     const data = await fetchText("/api/text", { path: item.path });
     showTextEditor(item, data.text, data.version);
   } catch (err) {
-    setTextEditorBusy(false, "");
-    textEditorOverlayEl.hidden = true;
-    setModalBackgroundLocked(false);
-    textEditorPath = null;
+    setTextEditorBusy();
     const message = t("openTextFailed", { error: err.message });
     setStatus(message);
     alert(message);
-    await load(cwd, false, true);
+    await closeTextEditor();
   }
 }
 
@@ -2163,17 +2164,18 @@ async function saveTextEditor() {
     return;
   }
   const path = textEditorPath;
-  setTextEditorBusy(true, t("savingText"));
+  setTextEditorBusy("savingText");
   try {
     await api("/api/text/save", { path, version: textEditorVersion }, {
       body: textEditorEl.value,
       headers: { "Content-Type": "text/plain; charset=utf-8" }
     });
-    setTextEditorBusy(false, "");
+    textEditorChanged = true;
+    setTextEditorBusy();
     await closeTextEditor();
     setStatus(t("textSaved"));
   } catch (err) {
-    setTextEditorBusy(false, "");
+    setTextEditorBusy();
     const message = t("saveTextFailed", { error: err.message });
     setStatus(message);
     alert(message);
@@ -2188,17 +2190,19 @@ async function actionNewText() {
   const name = input.trim();
   if (!name) return;
 
+  startListLoading(dir, t("creatingText"));
   try {
-    setBusy(true);
     setStatus(t("creatingText"));
     const data = await api("/api/text/create", { path: dir, name });
-    setBusy(false);
+    textEditorChanged = true;
     showTextEditor(data, "", data.version);
   } catch (err) {
-    setBusy(false);
     const message = t("createTextFailed", { error: err.message });
     setStatus(message);
     alert(message);
+  } finally {
+    loadingPath = null;
+    hideContentLoading();
   }
 }
 
