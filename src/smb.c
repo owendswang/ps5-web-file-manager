@@ -1,5 +1,4 @@
 #include "smb.h"
-#include "settings.h"
 #include "remote.h"
 #include "ntfs.h"
 #include "filemgr_internal.h"
@@ -165,6 +164,37 @@ int smb_parse_address(const char *input, smb_address_t *a) {
 invalid:
   errno = EINVAL;
   return -1;
+}
+
+static const char *config_dir(void) {
+  const char *override = getenv("WFM_CONFIG_DIR");
+  return override && override[0] ? override : "/data/wfm/config";
+}
+
+static int write_config_file(const char *name, int (*write_contents)(FILE *, int), int value) {
+  char path[PATH_MAX], temp[PATH_MAX];
+  if(path_join(path, sizeof(path), config_dir(), name) ||
+     snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  for(char *p = path + 1; *p; p++) {
+    if(*p != '/') continue;
+    *p = 0;
+    if(mkdir(path, 0700) && errno != EEXIST) return -1;
+    *p = '/';
+  }
+  int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+  if(fd < 0) return -1;
+  FILE *file = fdopen(fd, "wb");
+  if(!file) { close(fd); unlink(temp); return -1; }
+  int result = fchmod(fd, 0600) || write_contents(file, value) || fflush(file) || fsync(fd);
+  int error = errno;
+  if(fclose(file) && !result) { result = -1; error = errno; }
+  if(!result && rename(temp, path)) { result = -1; error = errno; }
+  if(result) unlink(temp);
+  errno = error;
+  return result ? -1 : 0;
 }
 
 static int save_config(int local);
@@ -784,7 +814,6 @@ void smb_append_spaces(strbuf_t *json, const char *current, int *first, int refr
     for(size_t i = 0; i < connection_count; i++) {
       saved_smb_t *saved = &connections[i];
       if((saved->address.path[0] == '/') != local) continue;
-      if(!usbntfs_enabled() && usbntfs_path(saved->address.path)) continue;
       int available = usbntfs_path(saved->address.path) ? usbntfs_present(saved->address.path) : saved->available;
       if(!*first) strbuf_append(json, ",");
       *first = 0;

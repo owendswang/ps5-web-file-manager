@@ -1,5 +1,4 @@
 #include "filemgr.h"
-#include "settings.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -494,7 +493,7 @@ api_folder_size(struct MHD_Connection *conn) {
 static int
 count_transfer_source(file_task_t *task, const char *src, const char *dst,
                        unsigned long long *total, unsigned long long *required) {
-  const char *local = resume_enabled() && !remote_path(dst) ? dst : NULL;
+  const char *local = !remote_path(dst) ? dst : NULL;
   if(!net_path(src) && !net_path(dst))
     return count_path(task, src, NULL, total, &task->file_count, &task->dir_count, local, required);
   struct stat source, target;
@@ -1534,12 +1533,7 @@ api_tasks(struct MHD_Connection *conn) {
   free(tracked_text);
   free(ack_text);
   pthread_mutex_lock(&g_tasks_lock);
-  strbuf_append(&b, "{\"ok\":true");
-#if WFM_SETTINGS
-  strbuf_append(&b, ",");
-  settings_json(&b);
-#endif
-  strbuf_append(&b, ",\"tasks\":[");
+  strbuf_append(&b, "{\"ok\":true,\"tasks\":[");
   if(last_result && tracked_id == last_id) {
     strbuf_append(&b, last_result);
     first = 0;
@@ -2428,9 +2422,6 @@ filemgr_api_request(struct MHD_Connection *conn, const char *url,
       api_folder_size(conn);
   }
   if(!strcmp(url, "/api/tasks")) return api_tasks(conn);
-#if WFM_SETTINGS
-  if(!strcmp(url, "/api/settings")) return api_settings(conn, method, body, body_size);
-#endif
   if(!strcmp(url, "/api/space")) return api_space(conn);
   if(!strcmp(url, "/api/smb/shares")) {
     return strcmp(method, MHD_HTTP_METHOD_POST) ?

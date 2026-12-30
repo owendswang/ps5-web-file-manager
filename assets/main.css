@@ -306,16 +306,11 @@ body {
   margin-left: 10px;
 }
 
-#settingsBtn,
 #fullscreenBtn {
   background-image: url("/icon-fullscreen.png");
   background-repeat: no-repeat;
   background-position: center;
   background-size: 16px 16px;
-}
-
-#settingsBtn {
-  background-image: url("/icon-settings.png");
 }
 
 #fullscreenBtn.restore {
@@ -1487,15 +1482,6 @@ input[type="checkbox"] {
 .permission-recursive input {
   flex: 0 0 auto;
   margin: 0 12px 0 0;
-}
-
-.settings-panel {
-  max-height: calc(100vh - 36px);
-  overflow-y: auto;
-}
-
-.settings-panel .permission-title {
-  margin-bottom: 26px;
 }
 
 .permission-actions {

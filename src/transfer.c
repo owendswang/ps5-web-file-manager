@@ -3,7 +3,6 @@
 #include "ntfs.h"
 #include "path_util.h"
 #include "remote.h"
-#include "settings.h"
 #include "vfs.h"
 
 #include <errno.h>
@@ -42,7 +41,7 @@ read_at(int fd, void *data, size_t size, uint64_t offset) {
 int transfer_partial_path(char *part, const char *target, const char *source,
                           unsigned long long size, unsigned long long modified) {
   *part = 0;
-  if(!modified || !transfer_use_pipeline(size) || !resume_enabled() || remote_path(target))
+  if(!modified || !transfer_use_pipeline(size) || remote_path(target))
     return 0;
   char parent[PATH_MAX], name[96], origin[20] = "";
   const char *base = path_basename(target);
@@ -355,7 +354,7 @@ transfer_prepare_output(int fd, uint64_t size, transfer_output_t *output) {
     length -= length % BFS_ALIGNMENT;
     status = sceFsBfsExtendFile(fd, length);
     /* A rounded-down reservation must never look like a resumable prefix. */
-    if(!status && length != (off_t)size && resume_enabled()) {
+    if(!status && length != (off_t)size) {
       struct stat st;
       if(fstat(fd, &st)) return -1;
       if(st.st_size == length) status = ftruncate(fd, (off_t)size);

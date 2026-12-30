@@ -14,7 +14,6 @@
 #include "json_util.h"
 #include "ntfs.h"
 #include "path_util.h"
-#include "settings.h"
 #include "vfs.h"
 #include "transfer.h"
 
@@ -321,7 +320,6 @@ api_upload_prepare(struct MHD_Connection *conn, const char *body,
     goto done;
   }
 
-  int resume = resume_enabled();
   if(has_active_task()) goto busy;
 
   if(usbntfs_path(path) && usbntfs_access(path, W_OK)) {
@@ -367,7 +365,7 @@ api_upload_prepare(struct MHD_Connection *conn, const char *body,
 
   pthread_mutex_lock(&g_tasks_lock);
   remove_finished_tasks_locked();
-  if(has_active_task_locked() || resume != resume_enabled()) {
+  if(has_active_task_locked()) {
     pthread_mutex_unlock(&g_tasks_lock);
     free_task(task);
     goto busy;

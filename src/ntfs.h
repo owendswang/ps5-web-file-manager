@@ -7,12 +7,6 @@
 #include "json_util.h"
 
 /* App-local USB filesystem; these are not kernel mounts. */
-#if WFM_SETTINGS
-int usbntfs_enabled(void);
-int usbntfs_set_enabled(int enabled);
-#else
-static inline int usbntfs_enabled(void) { return 1; }
-#endif
 int usbntfs_path(const char *path);
 int usbntfs_fd(int fd);
 /* NULL output preloads capacity during the startup read-only inspection. */

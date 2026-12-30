@@ -119,14 +119,6 @@ const uploadFolderEl = document.getElementById("uploadFolder");
 const dropUploadOverlayEl = document.getElementById("dropUploadOverlay");
 const initLoadingEl = document.getElementById("initLoading");
 const exitBtn = document.getElementById("exitBtn");
-const settingsBtn = document.getElementById("settingsBtn");
-const settingsOverlayEl = document.getElementById("settingsOverlay");
-const settingsNtfs = document.getElementById("settingsNtfs");
-const settingsResume = document.getElementById("settingsResume");
-const settingsCloseBtn = document.getElementById("settingsCloseBtn");
-const settingsSaveBtn = document.getElementById("settingsSaveBtn");
-let settings = null;
-let storageSettingsChanged = false;
 const fullscreenBtn = document.getElementById("fullscreenBtn");
 let browserLayoutPending = false;
 const textEditorOverlayEl = document.getElementById("textEditorOverlay");
@@ -313,8 +305,6 @@ function applyStaticText() {
   }
   exitBtn.title = t("exit");
   exitBtn.setAttribute("aria-label", t("exit"));
-  settingsBtn.title = t("settings");
-  settingsBtn.setAttribute("aria-label", settingsBtn.title);
   document.documentElement.classList.toggle("ps5-browser", isPlayStationBrowser());
   if (ps5Shortcuts) {
     document.documentElement.classList.add("ps5-keys");
@@ -869,7 +859,7 @@ function historyBlocked() {
     !contentLoadingEl.hidden || contentEl.classList.contains("loading") ||
     !textEditorOverlayEl.hidden || !imagePreviewOverlayEl.hidden ||
     !pkgInfoOverlayEl.hidden || !permissionOverlayEl.hidden ||
-    !extractOverlayEl.hidden || !aboutOverlayEl.hidden || !settingsOverlayEl.hidden);
+    !extractOverlayEl.hidden || !aboutOverlayEl.hidden);
 }
 
 function savePath(path) {
@@ -1717,55 +1707,6 @@ function closeAbout() {
   versionEl.focus();
 }
 
-function showSettingsValues() {
-  settingsNtfs.checked = settings.ntfs;
-  settingsResume.checked = settings.resume;
-}
-
-function syncSettings(next) {
-  if (!next || (settings && next.ntfs === settings.ntfs && next.resume === settings.resume)) return;
-  if (settings && next.ntfs !== settings.ntfs) storageSettingsChanged = true;
-  settings = next;
-  if (!settingsOverlayEl.hidden) showSettingsValues();
-}
-
-async function refreshStorageSettings() {
-  if (!settings || backgroundInteractionLocked()) return;
-  if (!settings.ntfs && isNtfsPath(cwd)) {
-    taskRefreshPath = "/";
-    await load("/", true, false, false, "replace");
-  } else if (storageSettingsChanged) {
-    await refreshSpaces();
-  }
-  storageSettingsChanged = false;
-}
-
-function closeSettings() {
-  if (settingsSaveBtn.disabled) return;
-  settingsOverlayEl.hidden = true;
-  setModalBackgroundLocked(false);
-  settingsBtn.focus();
-}
-
-async function saveSettings() {
-  if (settingsSaveBtn.disabled) return;
-  const controls = [settingsNtfs, settingsResume, settingsCloseBtn, settingsSaveBtn];
-  for (const el of controls) el.disabled = true;
-  try {
-    const data = await apiForm("/api/settings", {
-      ntfs: Number(settingsNtfs.checked), resume: Number(settingsResume.checked)
-    });
-    syncSettings(data.settings);
-  } catch (err) {
-    alert(err.message);
-    return;
-  } finally {
-    for (const el of controls) el.disabled = false;
-  }
-  closeSettings();
-  await refreshStorageSettings();
-}
-
 function addPkgInfoRow(name, value) {
   if (value === undefined || value === null || String(value) === "") return;
   const row = document.createElement("div");
@@ -2446,7 +2387,6 @@ function updateButtons() {
   nameFilterBtn.disabled = locked;
   setActionAvailability(parentBtn, locked, parentPath(cwd) === cwd);
   exitBtn.disabled = locked;
-  settingsBtn.disabled = locked || !settings;
   fullscreenBtn.disabled = locked;
   updateSelectionButtons(locked);
   renderClipboard();
@@ -3452,14 +3392,12 @@ function renderTasks(tasks) {
 
 async function pollTasksOnce() {
   const trackedIdAtStart = trackedTask ? trackedTask.id : 0;
-  const settingsAtStart = settings;
   try {
     const acknowledgeDownload = downloadAck;
     const params = {};
     if (acknowledgeDownload) params.download_ack = acknowledgeDownload;
     if (trackedIdAtStart) params.tracked_id = trackedIdAtStart;
     const data = await api("/api/tasks", params);
-    if (!settingsSaveBtn.disabled && settings === settingsAtStart) syncSettings(data.settings);
     if (downloadAck === acknowledgeDownload) downloadAck = 0;
     if ((trackedTask ? trackedTask.id : 0) !== trackedIdAtStart) {
       setTimeout(pollTasks, 0);
@@ -3535,7 +3473,6 @@ async function pollTasksOnce() {
       clearSelection(false);
       if (!await load(taskRefreshPath || cwd, false) && !loadingPath) await refreshSpaces();
     }
-    if (settings) await refreshStorageSettings();
     if (completion && completion.id !== lastCompletionId && !busy && overlayEl.hidden) {
       if (!document.hidden) await nextPaint();
       if (busy || !overlayEl.hidden) return;
@@ -3651,7 +3588,7 @@ function uploadConflicts(rels) {
 }
 
 function uploadModified(file) {
-  return (!settings || settings.resume) && file.arrayBuffer && file.lastModified || 0;
+  return file.arrayBuffer && file.lastModified || 0;
 }
 
 async function uploadSample(taskId, file, offset) {
@@ -3986,15 +3923,6 @@ uploadFilesEl.addEventListener("change", () => uploadFiles(uploadFilesEl.files))
 uploadFolderEl.addEventListener("change", () => uploadFiles(uploadFolderEl.files));
 if (!isPlayStationBrowser()) setupDropUpload();
 exitBtn.addEventListener("click", actionExit);
-settingsBtn.addEventListener("click", () => {
-  if (backgroundInteractionLocked() || !settings) return;
-  setModalBackgroundLocked(true);
-  showSettingsValues();
-  settingsOverlayEl.hidden = false;
-  settingsNtfs.focus();
-});
-settingsCloseBtn.addEventListener("click", closeSettings);
-settingsSaveBtn.addEventListener("click", saveSettings);
 fullscreenBtn.addEventListener("click", actionFullscreen);
 window.addEventListener("resize", updateFullscreenButton);
 versionEl.addEventListener("click", () => {
@@ -4121,10 +4049,6 @@ window.addEventListener("popstate", event => {
   if (holdRemoteRoot) writeHistoryPath(cwd, false, true);
   if (historyBlocked()) {
     writeHistoryPath(cwd, false);
-    if (!settingsOverlayEl.hidden) {
-      closeSettings();
-      return;
-    }
     if (!aboutOverlayEl.hidden) {
       closeAbout();
       return;
@@ -4249,8 +4173,7 @@ document.addEventListener("keydown", event => {
       (event.keyCode >= 37 && event.keyCode <= 40)) {
     document.body.classList.add("keyboard-navigation");
   }
-  const tabOverlay = !settingsOverlayEl.hidden ? settingsOverlayEl :
-    !aboutOverlayEl.hidden ? aboutOverlayEl : !smbManagerOverlayEl.hidden ? smbManagerOverlayEl : null;
+  const tabOverlay = !aboutOverlayEl.hidden ? aboutOverlayEl : !smbManagerOverlayEl.hidden ? smbManagerOverlayEl : null;
   if (tabOverlay && (event.key === "Tab" || event.keyCode === 9)) {
     const buttons = Array.from(tabOverlay.querySelectorAll("select:not(:disabled), input:not(:disabled), button:not(:disabled)"))
       .filter(button => button.offsetParent !== null);
@@ -4269,8 +4192,7 @@ document.addEventListener("keydown", event => {
   }
   if (event.key !== "Escape" && event.keyCode !== 27) return;
   let handled = true;
-  if (!settingsOverlayEl.hidden) closeSettings();
-  else if (!aboutOverlayEl.hidden) closeAbout();
+  if (!aboutOverlayEl.hidden) closeAbout();
   else if (!smbManagerOverlayEl.hidden) closeSmbManager();
   else if (!extractOverlayEl.hidden) closeExtractDialog();
   else if (!permissionOverlayEl.hidden) requestClosePermissionDialog();
@@ -4290,7 +4212,6 @@ document.querySelector("thead").addEventListener("click", event => {
   if (target && target.getAttribute("data-sort")) setSort(target.getAttribute("data-sort"));
 });
 for (const [overlay, close] of [
-  [settingsOverlayEl, closeSettings],
   [aboutOverlayEl, closeAbout],
   [smbManagerOverlayEl, closeSmbManager],
   [textEditorOverlayEl, requestCloseTextEditor],

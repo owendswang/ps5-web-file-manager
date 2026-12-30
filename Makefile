@@ -26,12 +26,10 @@ HOST_PKG_CONFIG ?= pkg-config
 BIN        := web-file-mgr.elf
 LINUX_BIN  := web-file-mgr-linux
 PS5_DEBUG  := $(if $(filter debug,$(MAKECMDGOALS)),1,0)
-WFM_SETTINGS ?= $(if $(filter debug linux,$(MAKECMDGOALS)),1,0)
 PS5_BUILD_DIR := .build-ps5/$(if $(filter debug,$(MAKECMDGOALS)),debug,release)
-PS5_BUILD_BIN := $(PS5_BUILD_DIR)/settings-$(WFM_SETTINGS)/$(BIN)
-LINUX_BUILD_BIN := .build-linux/settings-$(WFM_SETTINGS)/$(notdir $(LINUX_BIN))
+PS5_BUILD_BIN := $(PS5_BUILD_DIR)/$(BIN)
+LINUX_BUILD_BIN := .build-linux/$(notdir $(LINUX_BIN))
 COMMON_SRCS := src/main.c src/websrv.c src/filemgr.c src/file_response.c src/task.c src/upload.c src/download.c src/text.c src/list.c src/space.c src/fs_util.c src/json_util.c src/path_util.c src/asset.c src/mime.c src/notify.c src/pkg_installer.c src/pkg_info.c src/archive_extract.c src/archive_helper.c src/smb.c src/remote.c src/ntfs.c src/vfs.c src/transfer.c vendor/yxml/yxml.c
-COMMON_SRCS += src/settings.c
 PS5_SRCS    := $(COMMON_SRCS) src/app_installer.c src/browser_patch.c .build-fullscreen/hbc_patch.c
 HEADERS     := $(wildcard src/*.h)
 FULLSCREEN_HEAD := $(shell if test -f vendor/browser-fullscreen/.git; then git -C vendor/browser-fullscreen rev-parse --git-path HEAD; fi)
@@ -84,9 +82,6 @@ FORMAT_PS5 := -DCMAKE_SYSTEM_NAME=FreeBSD -DCMAKE_C_COMPILER=$(CC) -DCMAKE_AR=$(
               '-DCMAKE_C_FLAGS=-flto=thin -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables'
 LINUX_SRCS  := $(COMMON_SRCS)
 BASE_ASSETS := $(filter-out %.dds,$(wildcard assets/*))
-ifeq ($(WFM_SETTINGS),0)
-BASE_ASSETS := $(filter-out assets/icon-settings.png,$(BASE_ASSETS))
-endif
 ifneq ($(filter linux,$(MAKECMDGOALS)),)
 ASSETS      := $(BASE_ASSETS)
 else
@@ -99,7 +94,7 @@ CFLAGS := -Oz -flto=thin -fno-asynchronous-unwind-tables -fno-unwind-tables -Wal
 VENDOR_CFLAGS := -Ivendor/libsmb2/include -Ivendor/curl/include -Ivendor/yxml -I.build-ntfs/source/include -DCURL_STATICLIB
 VENDOR_CFLAGS += -Ivendor/libarchive/libarchive -DLIBARCHIVE_STATIC
 CFLAGS += $(VENDOR_CFLAGS) -I.build-jansson/ps5/include `$(PKG_CONFIG) libmicrohttpd --cflags`
-CFLAGS += -DWFM_DEBUG=$(PS5_DEBUG) -DWFM_SETTINGS=$(WFM_SETTINGS)
+CFLAGS += -DWFM_DEBUG=$(PS5_DEBUG)
 # Fullscreen release flags: fast native anchors only; live plan & safe scan omitted.
 CFLAGS += -DFULLSCREEN_LIVE_PLAN=0
 LDFLAGS := -Wl,--gc-sections
@@ -107,7 +102,7 @@ LDADD  := `$(PKG_CONFIG) libmicrohttpd --libs`
 LDADD  += -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceFsInternalForVsh
 LINUX_CFLAGS := -O2 -flto=auto -Wall -Werror -Isrc -DVERSION_TAG=\"$(VERSION_TAG)\" -DTITLE_ID=\"$(TITLE_ID)\"
 LINUX_CFLAGS += $(VENDOR_CFLAGS) -I.build-jansson/linux/include `$(HOST_PKG_CONFIG) libmicrohttpd --cflags`
-LINUX_CFLAGS += -DWFM_DEBUG=1 -DWFM_SETTINGS=$(WFM_SETTINGS)
+LINUX_CFLAGS += -DWFM_DEBUG=1
 LINUX_LDADD := `$(HOST_PKG_CONFIG) libmicrohttpd --libs` -pthread -Wl,--gc-sections
 
 .PHONY: all debug linux deps linux-deps clean force-copy
