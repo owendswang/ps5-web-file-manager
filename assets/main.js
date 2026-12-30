@@ -4122,7 +4122,12 @@ function ps5Key(event) {
 }
 
 if (ps5Shortcuts) {
-  document.addEventListener("keyup", event => releaseShortcuts(ps5Key(event)), true);
+  document.addEventListener("keyup", event => {
+    const key = ps5Key(event);
+    // The 4.03 browser toggles its window size on Square release.
+    if (key === "F2" && (heldShortcuts.has(key) || !isShortcutInput(event.target))) event.preventDefault();
+    releaseShortcuts(key);
+  }, true);
   window.addEventListener("blur", () => releaseShortcuts());
 }
 
