@@ -237,6 +237,13 @@ int wfm_closedir(wfm_dir_t *dir) {
   return result;
 }
 
+/* Keep the longer command timeout for file I/O and mutations after connecting. */
+static struct smb2_context *smb_connect_for_io(const char *path, smb_address_t *a) {
+  struct smb2_context *ctx = smb_connect_path(path, a);
+  if(ctx) smb2_set_timeout(ctx, 30);
+  return ctx;
+}
+
 int wfm_open(const char *path, int flags, ...) {
   if(usbntfs_path(path))return usbntfs_open(path,flags);
   if(net_path(path))return net_open(path,flags);
@@ -248,7 +255,7 @@ int wfm_open(const char *path, int flags, ...) {
   for(index = 0; index < SMB_FD_COUNT && remote_files[index].used; index++);
   if(index == SMB_FD_COUNT) { smb_unlock(); errno = EMFILE; return -1; }
   smb_address_t a;
-  struct smb2_context *ctx = smb_connect_path(path, &a);
+  struct smb2_context *ctx = smb_connect_for_io(path, &a);
   struct smb2fh *file = ctx ? smb2_open(ctx, a.relative, flags) : NULL;
   if(!file) {
     int error = ctx ? nterror_to_errno(smb2_get_nterror(ctx)) : errno;
@@ -466,7 +473,7 @@ static int remote_path_operation(const char *path, path_operation_t operation) {
   int original_errno = errno;
   smb_lock();
   smb_address_t a;
-  struct smb2_context *ctx = smb_connect_path(path, &a);
+  struct smb2_context *ctx = smb_connect_for_io(path, &a);
   int result = ctx ? smb_result(operation(ctx, a.relative)) : -1;
   int error = errno;
   if(ctx) smb2_destroy_context(ctx);
@@ -499,7 +506,7 @@ int wfm_rename(const char *src, const char *dst) {
   int original_errno = errno;
   smb_lock();
   smb_address_t a, b;
-  struct smb2_context *ctx = smb_connect_path(src, &a);
+  struct smb2_context *ctx = smb_connect_for_io(src, &a);
   int result = -1;
   if(ctx && !smb_parse_address(dst, &b)) {
     if(strcmp(a.server, b.server) || strcmp(a.share, b.share)) errno = EXDEV;

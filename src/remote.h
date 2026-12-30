@@ -5,6 +5,9 @@
 #include <sys/statvfs.h>
 #include "smb.h"
 
+/* Each connection attempt, directory or space query across all protocols. */
+#define REMOTE_QUERY_TIMEOUT_SECONDS 15
+
 /* FTP/WebDAV transport. SMB and native files retain their existing drivers. */
 int net_path(const char *path);
 int remote_path(const char *path);

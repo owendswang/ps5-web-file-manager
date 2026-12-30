@@ -166,10 +166,10 @@ const char *net_error_code(int error) {
   if(error==ENOTSUP || error==ESPIPE)return "remote_unsupported";
   return "remote_connect_failed";
 }
-static int perform(CURL *curl, int metadata) {
+static int perform(CURL *curl, long timeout_seconds) {
   last_error[0]=0;
   curl_easy_setopt(curl,CURLOPT_ERRORBUFFER,last_error);
-  curl_easy_setopt(curl,CURLOPT_TIMEOUT,metadata?20L:0L);
+  curl_easy_setopt(curl,CURLOPT_TIMEOUT,timeout_seconds);
   CURLcode code=curl_easy_perform(curl);
   curl_easy_setopt(curl,CURLOPT_ERRORBUFFER,NULL);
   long status=0; curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
@@ -234,7 +234,7 @@ static CURL *request_new(const char *path,const smb_address_t *auth,int director
     curl_easy_setopt(curl,CURLOPT_URL,encoded);
     curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(curl,CURLOPT_PROXY,"");
-    curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,8L);
+    curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,(long)REMOTE_QUERY_TIMEOUT_SECONDS);
     curl_easy_setopt(curl,CURLOPT_LOW_SPEED_LIMIT,1L);
     curl_easy_setopt(curl,CURLOPT_LOW_SPEED_TIME,30L);
     curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,0L);
@@ -394,7 +394,7 @@ static int dav_list(net_dir_t *dir,const smb_address_t *auth,int depth,struct st
   curl_easy_setopt(curl,CURLOPT_CUSTOMREQUEST,"PROPFIND");
   curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,collect_body);
   curl_easy_setopt(curl,CURLOPT_WRITEDATA,&response);
-  int result=perform(curl,1);
+  int result=perform(curl,REMOTE_QUERY_TIMEOUT_SECONDS);
   long status=0; curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
   if(result && status>=300 && status<400) {
     /* Some DAV servers require a collection's trailing slash, including Depth 0. */
@@ -404,7 +404,7 @@ static int dav_list(net_dir_t *dir,const smb_address_t *auth,int depth,struct st
        snprintf(directory_url,sizeof(directory_url),"%s/",url)<(int)sizeof(directory_url)) {
       free(response.data); memset(&response,0,sizeof(response));
       curl_easy_setopt(curl,CURLOPT_URL,directory_url);
-      result=perform(curl,1);
+      result=perform(curl,REMOTE_QUERY_TIMEOUT_SECONDS);
     }
   }
   if(response.error) { errno=response.error; result=-1; }
@@ -477,10 +477,10 @@ static int ftp_list(net_dir_t *dir,const smb_address_t *auth,struct statvfs *spa
   if(space)curl_easy_setopt(curl,CURLOPT_PREQUOTE,&ftp_space);
   curl_easy_setopt(curl,CURLOPT_HEADERFUNCTION,ftp_reply);
   curl_easy_setopt(curl,CURLOPT_HEADERDATA,&reply);
-  int result=perform(curl,1);
+  int result=perform(curl,REMOTE_QUERY_TIMEOUT_SECONDS);
   if(result && reply.code>=500 && reply.code<=504) {
     curl_easy_setopt(curl,CURLOPT_CUSTOMREQUEST,"LIST");
-    dir->count=0; result=perform(curl,1);
+    dir->count=0; result=perform(curl,REMOTE_QUERY_TIMEOUT_SECONDS);
   }
   if(result && !dir->count && last_curl_error==CURLE_REMOTE_FILE_NOT_FOUND && (reply.code==226 || reply.code==250))result=0;
   if(!result) { directory_stat(&dir->self,dir->path); dir->found=1; }
@@ -727,7 +727,7 @@ static void *upload_worker(void *opaque) {
     curl_easy_setopt(file->curl,CURLOPT_HTTPHEADER,headers);
     curl_easy_setopt(file->curl,CURLOPT_POSTFIELDS,"");
     curl_easy_setopt(file->curl,CURLOPT_CUSTOMREQUEST,"PROPFIND");
-    result=perform(file->curl,1);
+    result=perform(file->curl,REMOTE_QUERY_TIMEOUT_SECONDS);
     curl_easy_setopt(file->curl,CURLOPT_HTTPHEADER,NULL);
     curl_easy_setopt(file->curl,CURLOPT_POSTFIELDS,NULL);
     curl_easy_setopt(file->curl,CURLOPT_CUSTOMREQUEST,NULL);
@@ -888,7 +888,7 @@ static int path_command(const char *path,const char *dav,const char *ftp,int dir
     }
     curl_easy_setopt(curl,CURLOPT_HTTPHEADER,headers);
   }
-  result=perform(curl,1);
+  result=perform(curl,20);
 done: {
   int error=errno; curl_slist_free_all(headers); curl_slist_free_all(commands); curl_easy_cleanup(curl); errno=error; return result;
 }

@@ -28,7 +28,6 @@
 
 #define SMB_CONNECTION_MAX 64
 #define PATHS_FILE "paths.conf"
-#define SMB_TIMEOUT_SECONDS 30 /* Allow sleeping disks to spin up. */
 #if WFM_DEBUG
 #define SMB_DEBUG(...) do { fprintf(stderr, "SMB "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while(0)
 #else
@@ -302,14 +301,14 @@ static struct smb2_context *connect_address(const smb_address_t *a) {
   for(int attempt = 0; attempt < (a->password[0] ? 1 : 2); attempt++) {
     struct smb2_context *ctx = smb2_init_context();
     if(!ctx) { errno = ENOMEM; return NULL; }
-    smb2_set_timeout(ctx, SMB_TIMEOUT_SECONDS);
+    smb2_set_timeout(ctx, REMOTE_QUERY_TIMEOUT_SECONDS);
     smb2_set_user(ctx, a->user);
     smb2_set_password(ctx, attempt ? NULL : a->password);
     smb2_set_security_mode(ctx, SMB2_NEGOTIATE_SIGNING_ENABLED);
     if(a->domain[0]) smb2_set_domain(ctx, a->domain);
     SMB_DEBUG("connect server=%s share=%s user=%s domain=%s auth=%s password=%s signing=enabled timeout=%ds",
               a->server, a->share, a->user, a->domain[0] ? a->domain : "(default)",
-              attempt ? "anonymous" : "NTLM", a->password[0] ? "present" : "empty", SMB_TIMEOUT_SECONDS);
+              attempt ? "anonymous" : "NTLM", a->password[0] ? "present" : "empty", REMOTE_QUERY_TIMEOUT_SECONDS);
     int result = smb2_connect_share(ctx, a->server, a->share, a->user);
     if(result >= 0) {
       int fd = smb2_get_fd(ctx);
@@ -458,7 +457,7 @@ enum MHD_Result api_smb_shares(struct MHD_Connection *conn, const char *body, si
     if(ready < 0) { status = -errno; break; }
     status = smb2_service(ctx, pfd.revents);
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if(!result.done && now.tv_sec - start.tv_sec >= SMB_TIMEOUT_SECONDS) status = -ETIMEDOUT;
+    if(!result.done && now.tv_sec - start.tv_sec >= REMOTE_QUERY_TIMEOUT_SECONDS) status = -ETIMEDOUT;
   }
   if(!status) status = result.status;
   if(!status && !result.reply) status = -EIO;
