@@ -1280,7 +1280,7 @@ function updatePathRow(row, keepShares) {
   const directory = fields.directory.value.trim() || fields.directory.defaultValue;
   const loginChanged = row.login !== login && (login !== "local" || !!row.pathItem);
   const dirty = loginChanged || directory !== row.initialDirectory ||
-    (!!fields.password.value && (!row.hasPassword || fields.password.value !== readRemotePassword(row.pathItem)));
+    (login !== "local" && !!fields.password.value && (!row.hasPassword || fields.password.value !== readRemotePassword(row.pathItem)));
   row.classList.toggle("dirty", dirty);
   fields.apply.disabled = !dirty || smbManagerBusy();
 }
@@ -4047,8 +4047,7 @@ pathRows.addEventListener("change", event => {
   const field = event.target;
   const fields = field.form.elements;
   if (field === fields.protocol) {
-    fields.port.value = fields.username.value = fields.password.value = "";
-    fields.directory.value = fields.directory.defaultValue;
+    fields.port.value = "";
     setPathProtocol(field.form);
   } else if (field === fields.share) {
     applySmbShare(field);
