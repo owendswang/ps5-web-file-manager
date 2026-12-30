@@ -74,6 +74,7 @@ typedef struct file_task {
   unsigned int eta_sample_next;
   unsigned int eta_sample_count;
   int cancel_requested;
+  int unchanged; /* Only true while no file or directory could have been modified. */
   int resume_pending;
   resume_action_t resume_action;
   int range_fallback;

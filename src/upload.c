@@ -354,6 +354,7 @@ api_upload_prepare(struct MHD_Connection *conn, const char *body,
   task->resume_action = action;
   task->op = TASK_UPLOAD;
   task->state = TASK_RUNNING;
+  task->unchanged = 1;
   task->src_count = count;
   task->file_count = count;
   task->total = total;
@@ -472,6 +473,7 @@ filemgr_upload_begin(struct MHD_Connection *conn, void **upload_ctx) {
     goto fail;
   }
   ctx->stage = "creating target folders";
+  if(task) task->unchanged = 0;
   if(ensure_parent_dirs(base, rel)) {
     ctx->error = errno ? errno : EACCES;
     goto fail;

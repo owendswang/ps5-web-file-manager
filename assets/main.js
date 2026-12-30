@@ -13,7 +13,8 @@ let clipboard = null;
 let pendingOverlayText = "";
 let pendingOverlayLabel = "";
 let pendingAbortController = null;
-let taskRefreshPath = "/";
+let activeFileTask = null;
+let initialListPending = true;
 let hoverPaused = false;
 let hoverResumeTimer = 0;
 let hoveredRow = null;
@@ -351,18 +352,18 @@ function showProcessingIfSlow(start) {
   return true;
 }
 
-function startContentLoadingTimer() {
-  if (!contentLoadingEl.hidden || directoryLoadingTimer) return;
-  directoryLoadingTimer = setTimeout(() => {
-    directoryLoadingTimer = 0;
-    if (contentLoadingEl.hidden) showContentLoading();
-  }, LOADING_DISPLAY_DELAY);
+function startListLoading(path, text) {
+  loadingPath = path;
+  // Actions dim the list immediately. Only navigation and manual refresh wait.
+  if (text || !contentLoadingEl.hidden) return showContentLoading(text);
+  updateButtons();
+  if (!modalBackgroundLocked) directoryLoadingTimer = setTimeout(showContentLoading, LOADING_DISPLAY_DELAY);
 }
 
 function hideContentLoading() {
   clearTimeout(directoryLoadingTimer);
   directoryLoadingTimer = 0;
-  if (contentLoadingEl.hidden) return;
+  if (contentLoadingEl.hidden && loadingPath) return;
   contentEl.classList.toggle("loading", modalBackgroundLocked);
   contentLoadingEl.hidden = true;
   updateButtons();
@@ -738,7 +739,9 @@ function setStatus(text) {
 
 function setBusy(value) {
   busy = value;
-  updateButtons();
+  if (loadingPath || modalBackgroundLocked || !overlayEl.hidden) updateButtons();
+  else if (busy) showContentLoading(t("processing"));
+  else hideContentLoading();
 }
 
 function setModalBackgroundLocked(value) {
@@ -754,12 +757,13 @@ function backgroundInteractionLocked() {
 }
 
 function showTaskOverlay() {
-  setBusy(true);
   if (!overlayEl.hidden || taskOverlayTimer) return;
+  if (!busy) setBusy(true);
   taskOverlayTimer = setTimeout(() => {
     taskOverlayTimer = 0;
     overlayEl.hidden = false;
-    updateButtons();
+    if (loadingPath) updateButtons();
+    else hideContentLoading();
   }, TASK_OVERLAY_DISPLAY_DELAY);
 }
 
@@ -1740,7 +1744,7 @@ function launchElf(item) {
   if (!confirm(t("elfLaunchConfirm", { name: displayName(item) }))) return;
   runImmediateAction(t("launchElf"), () => apiForm("/api/launch-elf", {
     path: item.path
-  }));
+  }), false);
 }
 
 function openImagePreview(item) {
@@ -2021,7 +2025,6 @@ async function startExtractRequest(request, password, overwrite, passwordPrompte
   payload.overwrite = overwrite ? "1" : "0";
   setBusy(true);
   setStatus(t("extractStarting"));
-  taskRefreshPath = cwd;
   try {
     const data = await apiForm("/api/extract", payload);
     trackTask(data.task_id, "extract", false);
@@ -2065,7 +2068,6 @@ async function applyPermissionMode() {
   const mode = permissionModeEl.value;
   setPermissionBusy(true);
   setStatus(t("permissionChanging"));
-  taskRefreshPath = cwd;
   try {
     const data = await apiForm("/api/chmod", {
       paths: items.map(item => item.path).join("\n"),
@@ -2420,7 +2422,7 @@ function updateButtons() {
   if (locked) squareChecked = null;
   const shell = document.querySelector(".shell");
   shell.classList.toggle("interaction-locked", locked);
-  shell.classList.toggle("quiet-loading", Boolean(loadingPath && contentLoadingEl.hidden && !busy && !modalBackgroundLocked));
+  shell.classList.toggle("quiet-loading", locked && contentLoadingEl.hidden && overlayEl.hidden && !modalBackgroundLocked);
   shell.classList.toggle("modal-open", modalBackgroundLocked || !overlayEl.hidden);
   versionEl.disabled = locked;
   const navigationLocked = spaceNavigationLocked();
@@ -3029,11 +3031,10 @@ function classCell(className, text) {
 async function load(path, scrollTop, force, alertOnError, historyMode, rescan) {
   const shouldScrollTop = scrollTop !== false;
   if ((busy && !force) || loadingPath) return;
+  initialListPending = false;
   let storageRemoved;
-  loadingPath = path;
   const reorderOnFailure = clearFolderSizes();
-  updateButtons();
-  startContentLoadingTimer();
+  startListLoading(path);
   try {
     const data = await api("/api/list", { path });
     if (cwd !== data.path && nameFilter) {
@@ -3089,7 +3090,6 @@ async function loadAndReveal(path, scrollTop, force, alertOnError, historyMode, 
 
 async function runAction(label, fn, options) {
   try {
-    taskRefreshPath = cwd;
     setBusy(true);
     setStatus(t("actionBusy", { label }));
     const data = await fn();
@@ -3103,20 +3103,22 @@ async function runAction(label, fn, options) {
   }
 }
 
-async function runImmediateAction(label, fn) {
+async function runImmediateAction(label, fn, refresh = true) {
   const refreshPath = cwd;
+  startListLoading(refreshPath, t("processing"));
   try {
-    setBusy(true);
     setStatus(t("actionBusy", { label }));
     await fn();
-    clearSelection();
-    await load(refreshPath, false, true);
-    setStatus(t("actionDone", { label }));
   } catch (err) {
+    loadingPath = null;
+    hideContentLoading();
     showActionFailed(label, err.message);
-  } finally {
-    setBusy(false);
+    return;
   }
+  loadingPath = null;
+  if (!refresh) hideContentLoading();
+  if (!refresh || await load(refreshPath, false, true)) setStatus(t("actionDone", { label }));
+  else clearSelection();
 }
 
 function setClipboard(op) {
@@ -3304,9 +3306,7 @@ async function actionPaste() {
 
   try {
     pendingAbortController = new AbortController();
-    taskRefreshPath = cwd;
     showPendingOverlay(t("preparingPaste", { label }), label);
-    setBusy(true);
     setStatus(t("preparingStatus", { label }));
     await nextPaint();
     const payload = {
@@ -3337,26 +3337,26 @@ async function actionPaste() {
   }
 }
 
-function renderTasks(tasks) {
-  const fileTasks = tasks.filter(task => task.op !== "pkg_install");
-  const active = fileTasks.find(task => task.state === "queued" || task.state === "running");
-  if (!active && pendingOverlayText) {
+function renderTasks(fileTasks) {
+  activeFileTask = fileTasks.find(task => task.state === "queued" || task.state === "running");
+  if (!activeFileTask && pendingOverlayText) {
     renderPendingOverlay(pendingOverlayText, pendingOverlayLabel);
     showTaskOverlay();
     return;
   }
 
-  tasksEl.innerHTML = "";
-  const hasActive = Boolean(active);
-  if (hasActive) showTaskOverlay();
-  else {
+  if (!activeFileTask) {
+    // An idle poll must not unlock a request still waiting for its task ID.
+    if (!trackedTask && !taskOverlayTimer && overlayEl.hidden) return;
+    tasksEl.innerHTML = "";
     hideTaskOverlay();
-    if (!localActionBusy) setBusy(false);
+    if (busy && !localActionBusy) setBusy(false);
+    return;
   }
 
-  if (!hasActive) return;
-
-  const task = active;
+  tasksEl.innerHTML = "";
+  showTaskOverlay();
+  const task = activeFileTask;
   const byItems = !task.total && task.copy_items > 0;
   const total = Number(task.total || 0);
   const done = Number(task.done || 0);
@@ -3479,18 +3479,21 @@ async function pollTasksOnce() {
         } catch (err) {}
       }
     }
-    const wasBusy = busy;
-    const wasTaskBusy = Boolean(trackedTask || pendingOverlayText ||
-      !overlayEl.hidden || taskOverlayTimer);
-    renderTasks(tasks);
-    const becameIdle = wasBusy && !busy;
-    const taskBecameIdle = wasTaskBusy && !busy;
-    let shouldRefresh = false;
+    const previous = trackedTask || activeFileTask;
+    renderTasks(fileTasks);
+    const taskBecameIdle = previous && !busy;
+    // Another client can consume the final result before this poll.
+    let shouldRefresh = taskBecameIdle && (initialListPending ||
+      (previous.op !== "download" && !fileTasks.some(task => task.id === previous.id)));
     let sawTrackedTask = false;
     let completedDownload = false;
     for (const task of tasks) {
       if ((task.op === "download" || task.op === "upload") && isTerminalTask(task) &&
-          (!trackedTask || trackedTask.id !== task.id)) continue;
+          (!trackedTask || trackedTask.id !== task.id)) {
+        if (taskBecameIdle && previous.id === task.id && task.op === "upload" && !task.unchanged)
+          shouldRefresh = true;
+        continue;
+      }
       if (trackedTask && trackedTask.id === task.id) {
         sawTrackedTask = true;
         if (task.cancel_requested) trackedTask.cancelRequested = true;
@@ -3510,28 +3513,28 @@ async function pollTasksOnce() {
       if (isTerminalTask(task)) {
         if (task.op === "download") downloadAck = task.id;
         const retryingPassword = handleTerminalTask(task);
-        if (task.op !== "pkg_install" && !retryingPassword) shouldRefresh = true;
+        if (task.op !== "pkg_install" && task.op !== "download" && !task.unchanged && !retryingPassword)
+          shouldRefresh = true;
       }
     }
     if (trackedTask && trackedTask.id === trackedIdAtStart &&
-        becameIdle && !sawTrackedTask) {
+        taskBecameIdle && !sawTrackedTask) {
       if ((trackedTask.fromClipboard || trackedTask.clearClipboardOnDone) &&
           !trackedTask.cancelRequested) clearClipboardAfterPaste();
-      shouldRefresh = true;
       if (trackedTask.op === "download") {
         downloadQueue = [];
         showActionFailed(t("download"), t("downloadInterrupted"));
       }
       clearTrackedTask();
     }
-    if (taskBecameIdle && !fileTasks.length) shouldRefresh = true;
     if (completedDownload && downloadQueue.length && !trackedTask) {
       await startDownload([downloadQueue.shift()]);
       return;
     }
     if (shouldRefresh) {
+      if (taskBecameIdle && !loadingPath && !modalBackgroundLocked) showContentLoading();
       clearSelection(false);
-      if (!await load(taskRefreshPath || cwd, false) && !loadingPath) await refreshSpaces();
+      if (!await load(cwd, false) && !loadingPath) await refreshSpaces();
     }
     if (completion && completion.id !== lastCompletionId && !busy && overlayEl.hidden) {
       if (!document.hidden) await nextPaint();
@@ -3610,7 +3613,6 @@ async function startDownload(items) {
   try {
     localActionBusy = true;
     setBusy(true);
-    taskRefreshPath = cwd;
     setStatus(t("actionBusy", { label }));
     const data = await apiForm("/api/download/prepare", {
       paths: items.map(item => item.path).join("\n")
@@ -3766,7 +3768,6 @@ async function uploadFiles(files, relativeNames) {
 
   try {
     setBusy(true);
-    taskRefreshPath = target;
     const manifest = {
       path: target,
       src: rels[0],
@@ -4408,7 +4409,6 @@ async function init() {
   updateSortHeaders();
   cwd = historyPath() || readSavedPath();
   await refreshSpaces(false, "initial");
-  taskRefreshPath = cwd;
   seedHistoryPath(cwd);
   if (initLoadingEl) initLoadingEl.hidden = true;
   await pollTasks();
@@ -4416,10 +4416,9 @@ async function init() {
     setStatus(t("activeTask"));
     return;
   }
-  if (!await load(cwd, undefined, false, false) &&
-      cwd !== "/" && await load("/", undefined, false, false)) {
-    seedHistoryPath(cwd);
-  }
+  if (!initialListPending || await load(cwd) || cwd === "/") return;
+  if (cwd !== "/data" && await load("/data", undefined, false, false, "seed")) return;
+  await load("/", undefined, false, false, "seed");
 }
 
 init();

@@ -1299,6 +1299,7 @@ task_worker(void *arg) {
     }
   }
 
+  if(task->op != TASK_CHMOD) task->unchanged = 0;
   if(task->op == TASK_COPY) {
     size_t i;
     ret = 0;
@@ -1353,6 +1354,7 @@ task_worker(void *arg) {
     }
     if(!ret) {
       task_set_total(task, total);
+      task->unchanged = 0;
       for(i = 0; i < task->src_count && !ret; i++) {
         ret = chmod_task_path(task, task->srcs[i], task->chmod_mode,
                               task->recursive);
@@ -1474,6 +1476,7 @@ create_task_response(struct MHD_Connection *conn, task_op_t op,
 
   task->op = op;
   task->state = TASK_QUEUED;
+  task->unchanged = 1;
   task->chmod_mode = chmod_mode;
   task->recursive = recursive;
   snprintf(task->src, sizeof(task->src), "%s%s",
@@ -1559,6 +1562,7 @@ api_tasks(struct MHD_Connection *conn) {
       else if(count)
         strbuf_printf(&b, "\"scanned_files\":%zu,", count);
     }
+    if(!task_is_active(task) && task->unchanged) strbuf_append(&b, "\"unchanged\":true,");
     if(task->range_fallback) strbuf_append(&b, "\"range_fallback\":true,");
     strbuf_append(&b, "\"src\":");
     json_escape(&b, task->src);
