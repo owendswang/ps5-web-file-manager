@@ -30,6 +30,7 @@ int smb_result(int result);
 void storage_preload_local_paths(void);
 void smb_append_spaces(strbuf_t *json, const char *current, int *first, int refresh);
 enum MHD_Result api_smb_shares(struct MHD_Connection *conn, const char *body, size_t size);
+enum MHD_Result api_storage_order(struct MHD_Connection *conn, const char *body, size_t size);
 enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body,
                             size_t size, int connecting);
 enum MHD_Result api_smb_remove(struct MHD_Connection *conn, const char *body,

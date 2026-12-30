@@ -300,6 +300,10 @@ function applyStaticText() {
   for (const el of document.querySelectorAll("[data-i18n]")) {
     el.textContent = t(el.dataset.i18n);
   }
+  for (const button of pathTemplate.querySelectorAll(".path-order button")) {
+    button.title = t(button.name);
+    button.setAttribute("aria-label", button.title);
+  }
   if (isPlayStationBrowser()) {
     for (const el of document.querySelectorAll(".remote-only")) el.hidden = true;
   }
@@ -1311,11 +1315,14 @@ function addPathRow(source) {
   }
   setPathProtocol(draft);
   pathRows.insertBefore(draft, source ? source.nextSibling : null);
+  updatePathButtons(true);
   if (!source) smbConnectionListEl.scrollTop = smbConnectionListEl.scrollHeight;
   (source ? fields.directory : fields.protocol).focus();
 }
 
 function showStorageError(key, error, path) {
+  if (error.code === "storage_config_read_failed" || error.code === "storage_config_save_failed" ||
+      error.code === "storage_order_changed") return alert(error.message);
   const reason = backendErrorText(error.code, isPlayStationBrowser() ? "" : error.detail, error.message, path)
     .replace(/[:：]\s*$/, "");
   alert(t(key, { error: reason }));
@@ -1341,6 +1348,7 @@ async function openSmbManager(addedPath) {
   }
   smbManagerOverlayEl.hidden = false;
   setModalBackgroundLocked(true);
+  updatePathButtons(true);
   smbConnectionListEl.scrollTop = addedRow ?
     addedRow.getBoundingClientRect().top - pathRows.getBoundingClientRect().top : 0;
   smbManagerAddBtn.focus();
@@ -1364,14 +1372,44 @@ function smbManagerBusy() {
   return Boolean(localActionBusy || busy || loadingPath || !contentLoadingEl.hidden);
 }
 
-function updatePathButtons() {
+function updatePathButtons(rowsChanged) {
   const locked = smbManagerBusy();
   smbManagerCloseBtn.disabled = localActionBusy;
-  if (smbManagerAddBtn.disabled === locked) return;
+  if (!rowsChanged && smbManagerAddBtn.disabled === locked) return;
   smbManagerAddBtn.disabled = locked;
   for (const field of pathRows.querySelectorAll("input, select, button")) {
-    field.disabled = locked || (field.name === "apply" && !field.form.classList.contains("dirty"));
+    field.disabled = locked || (field.name === "apply" && !field.form.classList.contains("dirty")) ||
+      (field.name === "moveUp" && !field.form.previousElementSibling) ||
+      (field.name === "moveDown" && !field.form.nextElementSibling);
   }
+}
+
+async function movePathRow(button) {
+  if (smbManagerBusy() || button.disabled) return;
+  const row = button.form;
+  const up = button.name === "moveUp";
+  const first = up ? row.previousElementSibling : row;
+  const second = first.nextElementSibling;
+  const top = row.getBoundingClientRect().top;
+  // Drafts get their position when saved. Only crossing another saved row changes disk order.
+  const persist = first.pathItem && second.pathItem;
+  if (persist) setPathActionBusy(true);
+  try {
+    if (persist) {
+      await apiForm("/api/storage/order", { first: first.pathItem.path, second: second.pathItem.path });
+      await refreshSpaces();
+    }
+    pathRows.insertBefore(second, first);
+  } catch (err) {
+    showStorageError("storageSaveFailed", err);
+    return;
+  } finally {
+    if (persist) setPathActionBusy(false);
+    else updatePathButtons(true);
+  }
+  if (!button.disabled) button.focus();
+  const delta = row.getBoundingClientRect().top - top;
+  smbConnectionListEl.scrollTop += delta;
 }
 
 async function removePathRow(row) {
@@ -1379,6 +1417,7 @@ async function removePathRow(row) {
   if (!row.pathItem) {
     if (row.classList.contains("dirty") && confirm(t("discardPathConfirm")) !== true) return;
     row.remove();
+    updatePathButtons(true);
     smbManagerAddBtn.focus();
     return;
   }
@@ -1407,24 +1446,31 @@ function shouldListShares(pathFields) {
 
 function chooseSmbShare(select, shares) {
   if (!shares.length) throw new Error(t("smbNoShares"));
-  const label = t("smbChooseShare");
-  select.setAttribute("aria-label", label);
+  select.setAttribute("aria-label", t("smbChooseShare"));
   select.options.length = 0;
-  const prompt = new Option(label, "", true, true);
-  prompt.disabled = true;
-  select.add(prompt);
   for (const rawName of shares) {
     const name = decodeFsText(rawName);
     select.add(new Option(name, "/" + name));
   }
   select.add(new Option(t("smbManualPath"), "manual"));
+  select.selectedIndex = 0;
   select.form.elements.directory.hidden = true;
   select.hidden = false;
+  applySmbShare(select);
 }
 
-async function saveStoragePath(address, password, originalPath) {
+function applySmbShare(select) {
+  const directory = select.form.elements.directory;
+  const manual = select.value === "manual";
+  if (!manual) directory.value = select.value;
+  updatePathRow(select.form, !manual);
+  if (manual) directory.focus();
+}
+
+async function saveStoragePath(address, password, originalPath, before) {
   const fields = { address, password };
   if (originalPath !== undefined) fields.replace = originalPath;
+  if (before) fields.before = before;
   const data = await apiForm("/api/storage/add", fields);
   if (data.duplicate) alert(t("storagePathExists"));
   if (originalPath && originalPath !== data.path && isRemotePath(originalPath)) forgetRemotePassword(originalPath);
@@ -1518,7 +1564,9 @@ async function savePathRow(row) {
       focus = fields.share;
       return;
     }
-    const data = await saveStoragePath(address, password, previous ? previous.path : "");
+    let next = previous ? null : row.nextElementSibling;
+    while (next && !next.pathItem) next = next.nextElementSibling;
+    const data = await saveStoragePath(address, password, previous ? previous.path : "", next && next.pathItem.path);
     row.reset();
     copiedPasswords.delete(row);
     fillPathRow(row, data);
@@ -3991,16 +4039,14 @@ pathRows.addEventListener("change", event => {
     fields.directory.value = fields.directory.defaultValue;
     setPathProtocol(field.form);
   } else if (field === fields.share) {
-    const manual = field.value === "manual";
-    if (!manual) fields.directory.value = field.value;
-    updatePathRow(field.form, !manual);
-    if (manual) fields.directory.focus();
+    applySmbShare(field);
   }
 });
 // Confirming a field on the PS5 keyboard must not submit the row.
 pathRows.addEventListener("submit", event => event.preventDefault());
 pathRows.addEventListener("click", event => {
   const button = event.target;
+  if (button.name === "moveUp" || button.name === "moveDown") movePathRow(button);
   if (button.name === "apply" && !button.disabled) savePathRow(button.form);
   if (button.name === "duplicate") addPathRow(button.form);
   if (button.name === "discard") removePathRow(button.form);

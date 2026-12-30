@@ -1296,7 +1296,7 @@ input[type="checkbox"] {
   display: grid;
   grid-template-columns: 136px 1.35fr 82px 1fr 1fr 1.875fr 260px;
   grid-gap: 10px;
-  padding: 12px 0;
+  padding: 12px 0 12px 44px;
   border-bottom: 1px solid #2d343d;
   color: #aab4be;
   font-size: 17px;
@@ -1307,6 +1307,45 @@ input[type="checkbox"] {
   top: 0;
   z-index: 1;
   background: #15191e;
+}
+
+.path-form {
+  position: relative;
+}
+
+.path-order {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 0;
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  grid-gap: 4px;
+  width: 34px;
+}
+
+.path-form .path-order button {
+  height: auto;
+  align-self: stretch;
+  border-radius: 4px;
+  color: #c9d3dc;
+  outline-offset: -2px;
+}
+
+.path-order button::before {
+  content: "";
+  border: 6px solid transparent;
+  border-top: 0;
+  border-bottom: 8px solid currentColor;
+}
+
+.path-order [name="moveDown"]::before {
+  transform: rotate(180deg);
+}
+
+.path-form:first-child [name="moveUp"]:disabled,
+.path-form:last-child [name="moveDown"]:disabled {
+  opacity: .35;
 }
 
 .path-form label, .path-directory {
@@ -2026,6 +2065,15 @@ input[type="checkbox"] {
   .path-form {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-gap: 8px;
+    padding-left: 36px;
+  }
+
+  .path-form > label:first-of-type {
+    grid-column: 1 / -1;
+  }
+
+  .path-order {
+    width: 28px;
   }
 
   .path-form input, .path-form select, .path-form button {
@@ -2040,7 +2088,7 @@ input[type="checkbox"] {
     grid-column: auto;
   }
 
-  .path-form.local .path-directory, .path-account + .path-account {
+  .path-form.local .path-directory {
     grid-column: 1 / -1;
   }
 
@@ -2170,5 +2218,9 @@ input[type="checkbox"] {
 @media (max-width: 359px) {
   .space-info {
     font-size: 13px;
+  }
+
+  .path-form label > span, .path-actions {
+    font-size: 14px;
   }
 }

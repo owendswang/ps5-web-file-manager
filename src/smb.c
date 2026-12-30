@@ -27,6 +27,7 @@
 #include <smb2/smb2-errors.h>
 
 #define SMB_CONNECTION_MAX 64
+#define PATHS_FILE "paths.conf"
 #define SMB_TIMEOUT_SECONDS 30 /* Allow sleeping disks to spin up. */
 #if WFM_DEBUG
 #define SMB_DEBUG(...) do { fprintf(stderr, "SMB "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while(0)
@@ -47,12 +48,10 @@ static size_t connection_count;
 static pthread_once_t config_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t config_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t client_mutex = PTHREAD_MUTEX_INITIALIZER;
-static const char *const config_names[] = {"smb.conf", "custom.conf", "ftp.conf", "webdav.conf"};
-static _Atomic int config_error[4];
+static int config_error;
 static char client_error[512];
 static uint32_t client_status;
 static int refreshing_spaces;
-enum { CONFIG_MIGRATE_SMB = 1, CONFIG_MIGRATE_CUSTOM = 2 };
 
 int smb_path(const char *path) { return path && !strncmp(path, "smb://", 6); }
 void smb_lock(void) { pthread_mutex_lock(&client_mutex); }
@@ -166,39 +165,6 @@ invalid:
   return -1;
 }
 
-static const char *config_dir(void) {
-  const char *override = getenv("WFM_CONFIG_DIR");
-  return override && override[0] ? override : "/data/wfm/config";
-}
-
-static int write_config_file(const char *name, int (*write_contents)(FILE *, int), int value) {
-  char path[PATH_MAX], temp[PATH_MAX];
-  if(path_join(path, sizeof(path), config_dir(), name) ||
-     snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) {
-    errno = ENAMETOOLONG;
-    return -1;
-  }
-  for(char *p = path + 1; *p; p++) {
-    if(*p != '/') continue;
-    *p = 0;
-    if(mkdir(path, 0700) && errno != EEXIST) return -1;
-    *p = '/';
-  }
-  int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-  if(fd < 0) return -1;
-  FILE *file = fdopen(fd, "wb");
-  if(!file) { close(fd); unlink(temp); return -1; }
-  int result = fchmod(fd, 0600) || write_contents(file, value) || fflush(file) || fsync(fd);
-  int error = errno;
-  if(fclose(file) && !result) { result = -1; error = errno; }
-  if(!result && rename(temp, path)) { result = -1; error = errno; }
-  if(result) unlink(temp);
-  errno = error;
-  return result ? -1 : 0;
-}
-
-static int save_config(int local);
-
 static void trim_local_path(char *path) {
   size_t len = strlen(path);
   while(len > 1 && path[len - 1] == '/') path[--len] = 0;
@@ -218,84 +184,108 @@ static int parse_saved_address(const char *path, smb_address_t *a) {
   return 0;
 }
 
-static int config_kind(const char *path) {
-  return path[0]=='/'?1:!net_path(path)?0:
-    !strncmp(path,"ftp://",6)?2:3;
+static const char *config_dir(void) {
+  const char *override = getenv("WFM_CONFIG_DIR");
+  return override && override[0] ? override : "/data/wfm/config";
 }
 
-static int load_config_file(int kind, int *migrate) {
+/* Line order is display order. Only remote entries need a username and domain. */
+static int write_connections(FILE *file, size_t start) {
+  for(size_t i = start; i < connection_count; i++) {
+    const smb_address_t *a = &connections[i].address;
+    if((a->path[0] == '/' ? fprintf(file, "%s\n", a->path) :
+        fprintf(file, "%s\t%s\t%s\n", a->path, a->user, a->domain)) < 0) return -1;
+  }
+  return 0;
+}
+
+static int save_config(const char *name, size_t start) {
+  char path[PATH_MAX], temp[PATH_MAX];
+  if(path_join(path, sizeof(path), config_dir(), name) ||
+     snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  for(char *p = path + 1; *p; p++) {
+    if(*p != '/') continue;
+    *p = 0;
+    if(mkdir(path, 0700) && errno != EEXIST) return -1;
+    *p = '/';
+  }
+  int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+  if(fd < 0) return -1;
+  FILE *file = fdopen(fd, "wb");
+  if(!file) { close(fd); unlink(temp); return -1; }
+  int result = fchmod(fd, 0600) || write_connections(file, start) || fflush(file) || fsync(fd);
+  int error = errno;
+  if(fclose(file) && !result) { result = -1; error = errno; }
+  if(!result && rename(temp, path)) { result = -1; error = errno; }
+  if(result) unlink(temp);
+  errno = error;
+  return result ? -1 : 0;
+}
+
+static int load_config_file(const char *name) {
   char path[PATH_MAX], line[PATH_MAX + 1100];
-  if(snprintf(path, sizeof(path), "%s/%s", config_dir(), config_names[kind]) >= (int)sizeof(path)) return ENAMETOOLONG;
+  if(path_join(path, sizeof(path), config_dir(), name)) return ENAMETOOLONG;
   FILE *file = fopen(path, "rb");
-  if(!file) return errno == ENOENT ? 0 : errno;
-  int error = 0;
+  if(!file) return errno;
+  size_t start = connection_count;
+  int strip_passwords = 0, error = 0;
   while(fgets(line, sizeof(line), file)) {
     char *p = line, *fields[3];
     line[strcspn(line, "\r\n")] = 0;
     if(!line[0] || line[0] == '#') continue;
     for(size_t i = 0; i < 3; i++) fields[i] = strsep(&p, "\t");
     /* Ignore saved TLS connections without downgrading them or blocking other paths. */
-    if((kind==2 || kind==3) && (!strncmp(fields[0],"ftps://",7) ||
+    if(!strncmp(fields[0],"ftps://",7) ||
        !strncmp(fields[0],"webdavs://",10) || !strncmp(fields[0],"davs://",7) ||
-       !strncmp(fields[0],"https://",8))) continue;
+       !strncmp(fields[0],"https://",8)) continue;
     int local = fields[0][0] == '/';
-    if(p) *migrate |= 1 << kind; /* Discard passwords from the old four-column format. */
-    /* Split local paths saved by the interim mixed format. */
-    if(local && kind==0) *migrate |= CONFIG_MIGRATE_SMB | CONFIG_MIGRATE_CUSTOM;
+    if(p) strip_passwords = 1;
     smb_address_t a;
-    if((local && kind > 1) || (kind==1 && !local) ||
-       (!local && (config_kind(fields[0])!=kind || !fields[2])) || (p && strchr(p, '\t')) ||
+    if((!local && !fields[2]) || (p && strchr(p, '\t')) ||
        (local && ((fields[1] && fields[1][0]) || (fields[2] && fields[2][0]))) ||
        parse_saved_address(fields[0], &a) ||
        (!local && (copy_field(a.user, sizeof(a.user), fields[1], strlen(fields[1])) ||
                    copy_field(a.domain, sizeof(a.domain), fields[2], strlen(fields[2]))))) {
       error = EINVAL; break;
     }
-    if(strcmp(fields[0], a.path)) *migrate |= 1 << config_kind(a.path);
-    if(local && builtin_local_path(a.path)) { *migrate |= CONFIG_MIGRATE_CUSTOM; continue; }
+    if((local && builtin_local_path(a.path)) || connection_index(a.path) < connection_count) continue;
     memset(a.password, 0, sizeof(a.password));
-    if(connection_index(a.path) < connection_count) {
-      *migrate |= 1 << config_kind(a.path);
-      continue;
-    }
     if(connection_count == SMB_CONNECTION_MAX) { error = EINVAL; break; }
     connections[connection_count++] = (saved_smb_t){.address = a, .available = -1};
   }
   if(ferror(file)) error = EIO;
   fclose(file);
   memset(line, 0, sizeof(line));
+  /* Keep the existing cleanup for early four-column files. */
+  if(!error && strip_passwords && save_config(name, start)) return EIO;
   return error;
 }
 
+static void move_connection(size_t from, size_t to) {
+  if(from == to) return;
+  saved_smb_t saved = connections[from];
+  if(from < to) memmove(connections + from, connections + from + 1, (to - from) * sizeof(saved));
+  else memmove(connections + to + 1, connections + to, (from - to) * sizeof(saved));
+  connections[to] = saved;
+}
+
 static void load_config(void) {
-  int migrate = 0;
-  config_error[0] = load_config_file(0, &migrate);
-  int mixed = migrate & CONFIG_MIGRATE_CUSTOM;
-  config_error[2] = load_config_file(2, &migrate);
-  config_error[3] = load_config_file(3, &migrate);
-  config_error[1] = load_config_file(1, &migrate);
-  /* A legacy mixed smb.conf must keep its local paths until custom.conf is safe. */
-  if(mixed && config_error[0]) config_error[1] = config_error[0];
-  if((migrate & CONFIG_MIGRATE_CUSTOM) && save_config(1)) config_error[1] = errno;
-  if(mixed && config_error[1]) config_error[0] = config_error[1];
-  for(int kind = 0; kind <= 3; kind++)
-    if(kind != 1 && (migrate & (1 << kind)) && save_config(kind)) config_error[kind] = errno;
-}
-
-static int write_connections(FILE *file, int kind) {
-  int local=kind==1;
-  for(size_t i = 0; i < connection_count; i++) {
-    smb_address_t *a = &connections[i].address;
-    if(config_kind(a->path)!=kind) continue;
-    if((local ? fprintf(file, "%s\n", a->path) :
-                fprintf(file, "%s\t%s\t%s\n", a->path, a->user, a->domain)) < 0) return -1;
+  /* Even an empty paths.conf supersedes the old files after the last removal. */
+  config_error = load_config_file(PATHS_FILE);
+  if(config_error != ENOENT) return;
+  config_error = 0;
+  static const char *const legacy[] = {"smb.conf", "ftp.conf", "webdav.conf", "custom.conf"};
+  for(size_t i = 0; i < sizeof(legacy) / sizeof(*legacy); i++) {
+    int error = load_config_file(legacy[i]);
+    if(error && error != ENOENT) config_error = error;
   }
-  return 0;
-}
-
-static int save_config(int kind) {
-  if(config_error[kind]) { errno = config_error[kind]; return -1; }
-  return write_config_file(config_names[kind], write_connections, kind);
+  /* Some early smb.conf files also contained local paths. */
+  size_t next = 0;
+  for(size_t i = 0; i < connection_count; i++)
+    if(connections[i].address.path[0] != '/') move_connection(i, next++);
 }
 
 static int smb_login_failed(uint32_t status) {
@@ -369,12 +359,10 @@ struct smb2_context *smb_connect_path(const char *path, smb_address_t *a) {
 
 int storage_remote_address(const char *path, smb_address_t *address) {
   pthread_once(&config_once, load_config);
-  int config_errno = config_error[config_kind(path)];
-  if(config_errno) { errno = config_errno; return -1; }
   pthread_mutex_lock(&config_mutex);
   size_t index = current_space_index(path);
   int error = 0;
-  if(index == connection_count) error = ENOENT;
+  if(index == connection_count) error = config_error ? config_error : ENOENT;
   else {
     *address = connections[index].address;
     if(!can_probe_remote(&connections[index])) error = EACCES;
@@ -549,27 +537,42 @@ static void smb_space(saved_smb_t *saved, struct smb2_context *ctx) {
   } else set_space(saved, vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize, vfs.f_bavail, vfs.f_blocks);
 }
 
-/* Caller holds config_mutex. Write the new protocol first so a failed edit keeps the old path. */
-static int save_connection(size_t index, const saved_smb_t *saved) {
+/* Caller holds config_mutex. A NULL entry removes the row. */
+static int save_connection(size_t index, const saved_smb_t *saved, size_t before) {
   size_t old_count = connection_count;
   saved_smb_t old = connections[index];
-  int kind = config_kind(saved->address.path);
-  int old_kind = index < old_count ? config_kind(old.address.path) : kind;
-  if(config_error[old_kind]) { errno = config_error[old_kind]; return -1; }
-  connections[index] = *saved;
-  if(index == old_count) connection_count++;
+  if(!saved) {
+    move_connection(index, --connection_count);
+  } else {
+    connections[index] = *saved;
+    if(index == old_count) {
+      connection_count++;
+      move_connection(index, before);
+    }
+  }
 
-  int result = save_config(kind);
-  int migrate = !result && old_kind != kind;
-  if(migrate) result = save_config(old_kind);
-  if(!result) return 0;
+  if(!save_config(PATHS_FILE, 0)) {
+    if(!saved) memset(connections + connection_count, 0, sizeof(*connections));
+    return 0;
+  }
 
-  int error = errno;
+  if(!saved) move_connection(connection_count, index);
+  else if(index == old_count) move_connection(before, index);
   connections[index] = old;
   connection_count = old_count;
-  if(migrate && save_config(kind)) config_error[kind] = errno;
-  errno = error;
   return -1;
+}
+
+/* Never replace a configuration we could only partially read. */
+static enum MHD_Result config_read_error(struct MHD_Connection *conn) {
+  return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not read storage configuration",
+                                "storage_config_read_failed", strerror(config_error));
+}
+
+static enum MHD_Result storage_result(struct MHD_Connection *conn, int result) {
+  if(result) return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+    "could not save storage configuration", "storage_config_save_failed", strerror(errno));
+  return send_buffer(conn, MHD_HTTP_OK, strdup("{\"ok\":true}"), "application/json");
 }
 
 enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body, size_t size, int connecting) {
@@ -613,8 +616,7 @@ enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body, size_
   }
   free(password);
   if(has_active_task()) return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
-  int config_errno = config_error[config_kind(a.path)];
-  if(config_errno) return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not read storage configuration", "storage_config_read_failed", strerror(config_errno));
+  if(config_error && !connecting) return config_read_error(conn);
   saved_smb_t added = {.address = a, .authenticated = 1, .checked_at = time(NULL)};
   if(local) {
     wfm_dir_t *dir = wfm_opendir(a.path);
@@ -687,9 +689,19 @@ enum MHD_Result api_smb_add(struct MHD_Connection *conn, const char *body, size_
   }
   int result = 0;
   if(connecting) connections[index] = added;
-  else result = save_connection(index, &added);
+  else {
+    char *before = index == connection_count ? fs_path_value(body_form_value(body, size, "before")) : NULL;
+    size_t position = before ? connection_index(before) : connection_count;
+    if(before && position == connection_count) {
+      free(before);
+      pthread_mutex_unlock(&config_mutex);
+      return send_json_error_detail(conn, MHD_HTTP_CONFLICT, "Path list changed", "storage_order_changed", NULL);
+    }
+    free(before);
+    result = save_connection(index, &added, position);
+  }
   pthread_mutex_unlock(&config_mutex);
-  if(result) return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not save storage configuration", "storage_config_save_failed", strerror(errno));
+  if(result) return storage_result(conn, result);
 respond: {
   strbuf_t json = {0};
   strbuf_append(&json, "{\"ok\":true,\"path\":");
@@ -701,6 +713,28 @@ respond: {
 }
 }
 
+enum MHD_Result api_storage_order(struct MHD_Connection *conn, const char *body, size_t size) {
+  pthread_once(&config_once, load_config);
+  if(config_error) return config_read_error(conn);
+  char *first = fs_path_value(body_form_value(body, size, "first"));
+  char *second = fs_path_value(body_form_value(body, size, "second"));
+  pthread_mutex_lock(&config_mutex);
+  size_t i = first ? connection_index(first) : connection_count;
+  size_t j = second ? connection_index(second) : connection_count;
+  free(first);
+  free(second);
+  /* Check the pair by path, since another client may have reordered it. */
+  if(j >= connection_count || j != i + 1) {
+    pthread_mutex_unlock(&config_mutex);
+    return send_json_error_detail(conn, MHD_HTTP_CONFLICT, "Path list changed", "storage_order_changed", NULL);
+  }
+  move_connection(j, i);
+  int result = save_config(PATHS_FILE, 0);
+  if(result) move_connection(i, j);
+  pthread_mutex_unlock(&config_mutex);
+  return storage_result(conn, result);
+}
+
 enum MHD_Result api_smb_remove(struct MHD_Connection *conn, const char *body, size_t size) {
   char *path = fs_path_value(body_form_value(body, size, "path"));
   trim_whitespace(path);
@@ -710,26 +744,12 @@ enum MHD_Result api_smb_remove(struct MHD_Connection *conn, const char *body, si
   if(invalid) return send_json_error(conn, MHD_HTTP_BAD_REQUEST, "invalid saved path");
   if(has_active_task()) return send_json_error(conn, MHD_HTTP_CONFLICT, "another task is running");
   pthread_once(&config_once, load_config);
-  int config_errno = config_error[config_kind(address.path)];
-  if(config_errno) return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not read storage configuration", "storage_config_read_failed", strerror(config_errno));
+  if(config_error) return config_read_error(conn);
   pthread_mutex_lock(&config_mutex);
   size_t index = connection_index(address.path);
-  int result = 0;
-  if(index < connection_count) {
-    saved_smb_t removed = connections[index];
-    size_t following = connection_count - index - 1;
-    memmove(connections + index, connections + index + 1, following * sizeof(*connections));
-    connection_count--;
-    result = save_config(config_kind(removed.address.path));
-    if(result) {
-      memmove(connections + index + 1, connections + index, following * sizeof(*connections));
-      connections[index] = removed;
-      connection_count++;
-    } else memset(connections + connection_count, 0, sizeof(*connections));
-  }
+  int result = index < connection_count ? save_connection(index, NULL, index) : 0;
   pthread_mutex_unlock(&config_mutex);
-  if(result) return send_json_error_detail(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "could not save storage configuration", "storage_config_save_failed", strerror(errno));
-  return send_buffer(conn, MHD_HTTP_OK, strdup("{\"ok\":true}"), "application/json");
+  return storage_result(conn, result);
 }
 
 static void refresh_saved_space(saved_smb_t *saved) {
@@ -810,23 +830,20 @@ void smb_append_spaces(strbuf_t *json, const char *current, int *first, int refr
       else pthread_detach(thread);
     }
   }
-  for(int local = 0; local <= 1; local++) {
-    for(size_t i = 0; i < connection_count; i++) {
-      saved_smb_t *saved = &connections[i];
-      if((saved->address.path[0] == '/') != local) continue;
-      int available = usbntfs_path(saved->address.path) ? usbntfs_present(saved->address.path) : saved->available;
-      if(!*first) strbuf_append(json, ",");
-      *first = 0;
-      strbuf_append(json, "{\"custom\":true,\"label\":");
-      json_escape(json, saved->address.path);
-      strbuf_append(json, ",\"path\":");
-      json_escape(json, saved->address.path);
-      strbuf_append(json, ",\"user\":"); json_escape(json, saved->address.user);
-      strbuf_append(json, ",\"domain\":"); json_escape(json, saved->address.domain);
-      strbuf_printf(json, ",\"free\":%llu,\"total\":%llu,\"available\":%s,\"current\":%s}",
-        saved->free_bytes, saved->total_bytes, available < 0 ? "null" : available ? "true" : "false",
-        i == current_index ? "true" : "false");
-    }
+  for(size_t i = 0; i < connection_count; i++) {
+    saved_smb_t *saved = &connections[i];
+    int available = usbntfs_path(saved->address.path) ? usbntfs_present(saved->address.path) : saved->available;
+    if(!*first) strbuf_append(json, ",");
+    *first = 0;
+    strbuf_append(json, "{\"custom\":true,\"label\":");
+    json_escape(json, saved->address.path);
+    strbuf_append(json, ",\"path\":");
+    json_escape(json, saved->address.path);
+    strbuf_append(json, ",\"user\":"); json_escape(json, saved->address.user);
+    strbuf_append(json, ",\"domain\":"); json_escape(json, saved->address.domain);
+    strbuf_printf(json, ",\"free\":%llu,\"total\":%llu,\"available\":%s,\"current\":%s}",
+      saved->free_bytes, saved->total_bytes, available < 0 ? "null" : available ? "true" : "false",
+      i == current_index ? "true" : "false");
   }
   pthread_mutex_unlock(&config_mutex);
 }
