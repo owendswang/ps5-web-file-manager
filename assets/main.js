@@ -10,9 +10,7 @@ let focusedPath = null;
 let trackedTask = null;
 let busy = false;
 let clipboard = null;
-let pendingOverlayText = "";
-let pendingOverlayLabel = "";
-let pendingAbortController = null;
+let pendingTask = null;
 let activeFileTask = null;
 let initialListPending = true;
 let hoverPaused = false;
@@ -24,7 +22,6 @@ const heldShortcuts = new Set();
 let squareChecked = null;
 let loadingPath = null;
 let directoryLoadingTimer = 0;
-let taskOverlayTimer = 0;
 let lastCompletionId = null;
 let taskPollPromise = null;
 let localActionBusy = false;
@@ -59,7 +56,6 @@ const PASTE_TASK_KEY = "ps5-web-file-mgr:paste-task";
 const SORT_KEY = "ps5-web-file-mgr:list-sort";
 const ARCHIVE_PASSWORD_KEY = "ps5-web-file-mgr:archive-password";
 const LOADING_DISPLAY_DELAY = 250;
-const TASK_OVERLAY_DISPLAY_DELAY = 1200;
 const LIST_WINDOW_THRESHOLD = 128;
 const ROW_BATCH = 16;
 const EXTRACT_NAME_LIMIT = 48;
@@ -336,8 +332,8 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function showContentLoading(text) {
-  contentLoadingTextEl.textContent = text || t("readDir");
+function showContentLoading(text = t("readDir")) {
+  contentLoadingTextEl.textContent = text;
   contentLoadingEl.style.top = contentEl.scrollTop + "px";
   contentLoadingEl.hidden = false;
   contentEl.classList.add("loading");
@@ -627,6 +623,7 @@ function isTerminalTask(task) {
 }
 
 function trackTask(id, op, fromClipboard, clearClipboardOnDone) {
+  pendingTask = null;
   trackedTask = {
     id,
     op,
@@ -756,21 +753,19 @@ function backgroundInteractionLocked() {
 }
 
 function showTaskOverlay() {
-  if (!overlayEl.hidden || taskOverlayTimer) return;
-  if (!busy) setBusy(true);
-  taskOverlayTimer = setTimeout(() => {
-    taskOverlayTimer = 0;
-    overlayEl.hidden = false;
-    if (loadingPath) updateButtons();
-    else hideContentLoading();
-  }, TASK_OVERLAY_DISPLAY_DELAY);
+  if (!overlayEl.hidden) return;
+  overlayEl.hidden = false;
+  busy = true;
+  if (contentLoadingEl.hidden) updateButtons();
+  else hideContentLoading();
 }
 
 function hideTaskOverlay() {
-  clearTimeout(taskOverlayTimer);
-  taskOverlayTimer = 0;
+  pendingTask = null;
+  tasksEl.textContent = "";
   overlayEl.hidden = true;
-  document.querySelector(".shell").classList.toggle("modal-open", modalBackgroundLocked);
+  if (localActionBusy) updateButtons();
+  else setBusy(false);
 }
 
 function showActionFailed(label, error) {
@@ -870,8 +865,7 @@ function seedHistoryPath(path) {
 }
 
 function historyBlocked() {
-  return Boolean(busy || loadingPath || pendingAbortController ||
-    pendingOverlayText || taskOverlayTimer || !overlayEl.hidden || !smbManagerOverlayEl.hidden ||
+  return Boolean(busy || loadingPath || !overlayEl.hidden || !smbManagerOverlayEl.hidden ||
     !contentLoadingEl.hidden || contentEl.classList.contains("loading") ||
     !textEditorOverlayEl.hidden || !imagePreviewOverlayEl.hidden ||
     !pkgInfoOverlayEl.hidden || !permissionOverlayEl.hidden ||
@@ -1727,7 +1721,7 @@ async function queuePkgInstall(items) {
     showActionFailed(t("installPackage"), err.message);
   } finally {
     localActionBusy = false;
-    if (overlayEl.hidden && !taskOverlayTimer) setBusy(false);
+    if (overlayEl.hidden) setBusy(false);
   }
 }
 
@@ -2022,7 +2016,8 @@ async function startExtractRequest(request, password, overwrite, passwordPrompte
   const payload = Object.assign({}, request);
   if (password !== undefined) payload.password = password;
   payload.overwrite = overwrite ? "1" : "0";
-  setBusy(true);
+  const paths = request.paths.split("\n");
+  showPendingOverlay("extract", paths[0], paths.length);
   setStatus(t("extractStarting"));
   try {
     const data = await apiForm("/api/extract", payload);
@@ -2035,8 +2030,8 @@ async function startExtractRequest(request, password, overwrite, passwordPrompte
     setStatus(t("taskCreated", { label: t("extract") }));
     await pollTasks();
   } catch (err) {
+    hideTaskOverlay();
     showActionFailed(t("extract"), err.message);
-    setBusy(false);
   }
 }
 
@@ -2066,6 +2061,8 @@ async function applyPermissionMode() {
   const items = permissionItems.slice();
   const mode = permissionModeEl.value;
   setPermissionBusy(true);
+  permissionOverlayEl.hidden = true;
+  showPendingOverlay("chmod", items[0].path, items.length);
   setStatus(t("permissionChanging"));
   try {
     const data = await apiForm("/api/chmod", {
@@ -2075,12 +2072,13 @@ async function applyPermissionMode() {
     });
     setPermissionBusy(false);
     closePermissionDialog();
-    setBusy(true);
     trackTask(data.task_id, "chmod", false);
     clearSelection(false);
     setStatus(t("taskCreated", { label: t("permissionsTitle") }));
     await pollTasks();
   } catch (err) {
+    hideTaskOverlay();
+    permissionOverlayEl.hidden = false;
     setPermissionBusy(false);
     const message = t("permissionChangeFailed", { error: err.message });
     setStatus(message);
@@ -2439,8 +2437,6 @@ function updateButtons() {
   uploadBtn.disabled = locked;
   uploadMenuBtn.disabled = locked;
   uploadFolderBtn.disabled = locked;
-  uploadFilesEl.disabled = locked;
-  uploadFolderEl.disabled = locked;
   document.getElementById("mkdirBtn").disabled = locked;
   newTextBtn.disabled = locked;
   const virtualStorage = isVirtualStoragePath(cwd);
@@ -3092,21 +3088,6 @@ async function loadAndReveal(path, scrollTop, force, alertOnError, historyMode, 
   return ok;
 }
 
-async function runAction(label, fn, options) {
-  try {
-    setBusy(true);
-    setStatus(t("actionBusy", { label }));
-    const data = await fn();
-    setStatus(t("taskCreated", { label }));
-    trackTask(data.task_id, "delete", false, options && options.clearClipboardOnDone);
-    clearSelection(false);
-    await pollTasks();
-  } catch (err) {
-    setBusy(false);
-    showActionFailed(label, err.message);
-  }
-}
-
 async function runImmediateAction(label, fn, refresh = true) {
   const refreshPath = cwd;
   startListLoading(refreshPath, t("processing"));
@@ -3209,54 +3190,9 @@ function conflictText(names) {
   return names.length > 4 ? t("selectedItems", { name: shown, count: names.length }) : shown;
 }
 
-function renderPendingOverlay(text, label) {
-  tasksEl.innerHTML = "";
-  const div = document.createElement("div");
-  div.className = "task running";
-
-  const head = document.createElement("div");
-  head.className = "task-head has-amount";
-  const name = document.createElement("div");
-  name.className = "task-name";
-  name.textContent = label || t("preparingTask");
-  const amount = document.createElement("div");
-  amount.className = "task-amount";
-  amount.textContent = t("pleaseWait");
-  appendChildren(head, name, amount);
-
-  const current = document.createElement("div");
-  current.className = "task-current";
-  current.textContent = displayPath(text);
-
-  const progress = document.createElement("div");
-  progress.className = "progress";
-  const progressText = document.createElement("div");
-  progressText.className = "progress-text";
-  progressText.textContent = t("checking");
-  progress.appendChild(progressText);
-
-  const cancel = document.createElement("button");
-  cancel.className = "danger";
-  cancel.textContent = t("cancel");
-  bindPress(cancel, () => {
-    if (pendingAbortController) pendingAbortController.abort();
-    pendingAbortController = null;
-    pendingOverlayText = "";
-    pendingOverlayLabel = "";
-    hideTaskOverlay();
-    setStatus(t("cancelPrepare"));
-    setBusy(false);
-  });
-
-  appendChildren(div, head, current, progress, cancel);
-  tasksEl.appendChild(div);
-}
-
-function showPendingOverlay(text, label) {
-  pendingOverlayText = text;
-  pendingOverlayLabel = label || "";
-  renderPendingOverlay(text, pendingOverlayLabel);
-  showTaskOverlay();
+function showPendingOverlay(op, src, count, controller) {
+  pendingTask = { op, src, src_count: count, controller, state: "queued" };
+  renderTask(pendingTask);
 }
 
 function renderTaskPath(element, path) {
@@ -3309,19 +3245,16 @@ async function actionPaste() {
   }
 
   try {
-    pendingAbortController = new AbortController();
-    showPendingOverlay(t("preparingPaste", { label }), label);
+    const controller = new AbortController();
+    showPendingOverlay(op, clipboard.items[0].path, clipboard.items.length, controller);
     setStatus(t("preparingStatus", { label }));
-    await nextPaint();
+    if (!document.hidden) await nextPaint();
     const payload = {
       paths: clipboard.items.map(item => item.path).join("\n"),
       dst: cwd,
       overwrite: hasFileConflicts || hasDirConflicts ? "1" : "0"
     };
-    const data = await apiForm("/api/" + op, payload, { signal: pendingAbortController.signal });
-    pendingAbortController = null;
-    pendingOverlayText = "";
-    pendingOverlayLabel = "";
+    const data = await apiForm("/api/" + op, payload, { signal: controller.signal });
     setStatus(t("taskCreated", { label }));
     trackTask(data.task_id, op, true);
     // Remember only the initiating tab's task, never the user's resume decision.
@@ -3330,37 +3263,25 @@ async function actionPaste() {
     await pollTasks();
   } catch (err) {
     const aborted = err && err.name === "AbortError";
-    pendingAbortController = null;
-    pendingOverlayText = "";
-    pendingOverlayLabel = "";
     hideTaskOverlay();
     if (aborted) setStatus(t("cancelPrepare"));
     else showActionFailed(label, err.message);
     renderClipboard();
-    setBusy(false);
   }
 }
 
 function renderTasks(fileTasks) {
+  // An idle poll must not dismiss the preparation view before the task ID arrives.
+  if (pendingTask) return;
   activeFileTask = fileTasks.find(task => task.state === "queued" || task.state === "running");
-  if (!activeFileTask && pendingOverlayText) {
-    renderPendingOverlay(pendingOverlayText, pendingOverlayLabel);
-    showTaskOverlay();
-    return;
-  }
+  if (activeFileTask) renderTask(activeFileTask);
+  else if (trackedTask || !overlayEl.hidden) hideTaskOverlay();
+}
 
-  if (!activeFileTask) {
-    // An idle poll must not unlock a request still waiting for its task ID.
-    if (!trackedTask && !taskOverlayTimer && overlayEl.hidden) return;
-    tasksEl.innerHTML = "";
-    hideTaskOverlay();
-    if (busy && !localActionBusy) setBusy(false);
-    return;
-  }
-
+function renderTask(task) {
   tasksEl.innerHTML = "";
   showTaskOverlay();
-  const task = activeFileTask;
+  const pending = task === pendingTask;
   const byItems = !task.total && task.copy_items > 0;
   const total = Number(task.total || 0);
   const done = Number(task.done || 0);
@@ -3388,7 +3309,7 @@ function renderTasks(fileTasks) {
   head.appendChild(name);
   const elapsed = document.createElement("div");
   elapsed.className = "task-elapsed";
-  elapsed.textContent = t("elapsedLabel") + ": " + taskElapsed(task);
+  elapsed.textContent = pending ? t("pleaseWait") : t("elapsedLabel") + ": " + taskElapsed(task);
   head.appendChild(elapsed);
 
   const current = document.createElement("div");
@@ -3418,7 +3339,7 @@ function renderTasks(fileTasks) {
   bar.style.width = isDelete ? "0" : pct + "%";
   const progressText = document.createElement("div");
   progressText.className = "progress-text";
-  progressText.textContent = task.resume_pending ? t("resumeWaiting") :
+  progressText.textContent = pending ? t("preparing") : task.resume_pending ? t("resumeWaiting") :
     task.scanned_files ? t("preparing") + " · " + fileCountText(task.scanned_files) :
     isDownload ? (total ? pct + "%" : t("preparing")) :
     isPreparing ? t("preparing") : isFinishing ? t("finishing") :
@@ -3429,8 +3350,12 @@ function renderTasks(fileTasks) {
   const cancel = document.createElement("button");
   cancel.className = "danger";
   cancel.textContent = task.cancel_requested ? t("canceling") : t("cancel");
-  cancel.disabled = task.cancel_requested;
+  cancel.disabled = pending ? !task.controller : task.cancel_requested;
   bindPress(cancel, () => {
+    if (pending) {
+      if (pendingTask === task && task.controller) task.controller.abort();
+      return;
+    }
     if (confirm(t("cancelTaskConfirm", { label: opLabel(task.op) }))) {
       // Keep sampling until the backend accepts an upload cancellation.
       if (task.op !== "upload") requestTaskCancel(task.id);
@@ -3447,7 +3372,7 @@ function renderTasks(fileTasks) {
     }
   });
 
-  if (isDelete) appendChildren(div, head, current, cancel);
+  if (isDelete && !pending) appendChildren(div, head, current, cancel);
   else if (total && !isFinishing) appendChildren(div, head, current, meta, progress, cancel);
   else appendChildren(div, head, current, progress, cancel);
   tasksEl.appendChild(div);
@@ -3589,7 +3514,7 @@ function actionRename() {
   runImmediateAction(t("rename"), () => api("/api/rename", { path: item.path, name }));
 }
 
-function actionDelete() {
+async function actionDelete() {
   if (busy || loadingPath || selected.size === 0) return;
   const items = selectedEntries();
   const paths = items.map(item => item.path);
@@ -3597,9 +3522,20 @@ function actionDelete() {
   const confirmKey = items.some(item => item.type === "d") ?
     "deleteConfirmRecursive" : "deleteConfirm";
   if (!confirm(t(confirmKey, { name: target }))) return;
-  runAction(t("delete"), () => apiForm("/api/delete", { paths: paths.join("\n") }), {
-    clearClipboardOnDone: pathsTouchClipboard(paths)
-  });
+  const label = t("delete");
+  const clearOnDone = pathsTouchClipboard(paths);
+  showPendingOverlay("delete", paths[0], paths.length);
+  try {
+    setStatus(t("actionBusy", { label }));
+    const data = await apiForm("/api/delete", { paths: paths.join("\n") });
+    setStatus(t("taskCreated", { label }));
+    trackTask(data.task_id, "delete", false, clearOnDone);
+    clearSelection(false);
+    await pollTasks();
+  } catch (err) {
+    hideTaskOverlay();
+    showActionFailed(label, err.message);
+  }
 }
 
 async function actionDownload() {
@@ -3615,8 +3551,7 @@ async function actionDownload() {
 async function startDownload(items) {
   const label = t("download");
   try {
-    localActionBusy = true;
-    setBusy(true);
+    showPendingOverlay("download", items[0].path, items.length);
     setStatus(t("actionBusy", { label }));
     const data = await apiForm("/api/download/prepare", {
       paths: items.map(item => item.path).join("\n")
@@ -3632,10 +3567,8 @@ async function startDownload(items) {
     setStatus(t("downloadStarted", { name: itemTitle(items) }));
   } catch (err) {
     downloadQueue = [];
-    setBusy(false);
+    hideTaskOverlay();
     showActionFailed(label, err.message);
-  } finally {
-    localActionBusy = false;
   }
 }
 
@@ -3738,40 +3671,28 @@ async function uploadFileRequest(taskId, file, rel, overwrite, index, offset) {
 
 async function uploadFiles(files, relativeNames) {
   if (backgroundInteractionLocked() || !files.length) return;
-  const start = performance.now();
+  const target = cwd;
   const list = Array.prototype.slice.call(files);
-  let useLoading = false;
-  let rels = [];
-  let sizes = [];
-  let total = 0;
-  let conflicts = [];
+  const first = relativeNames ? relativeNames[0] : uploadRelativeName(list[0]);
+  let taskId = 0;
 
   try {
+    showPendingOverlay("upload", first, list.length);
+    if (!document.hidden) await nextPaint();
+    const rels = [], sizes = [];
+    let total = 0;
     for (let i = 0; i < list.length; i++) {
       const file = list[i];
       rels.push(relativeNames ? relativeNames[i] : uploadRelativeName(file));
       const modified = uploadModified(file);
       sizes.push(String(file.size || 0) + (modified ? ":" + modified : ""));
       total += Number(file.size || 0);
-      if (!useLoading && showProcessingIfSlow(start)) {
-        useLoading = true;
-        await nextPaint();
-      }
     }
-    conflicts = uploadConflicts(rels);
-  } finally {
-    if (useLoading) hideContentLoading();
-  }
+    const conflicts = uploadConflicts(rels);
+    const overwrite = conflicts.length &&
+      confirm(t("uploadOverwriteConfirm", { names: conflictText(conflicts) }));
+    if (conflicts.length && !overwrite) return;
 
-  const overwrite = conflicts.length &&
-    confirm(t("uploadOverwriteConfirm", { names: conflictText(conflicts) }));
-  if (conflicts.length && !overwrite) return;
-
-  const target = cwd;
-  let taskId = 0;
-
-  try {
-    setBusy(true);
     const manifest = {
       path: target,
       src: rels[0],
@@ -3804,7 +3725,7 @@ async function uploadFiles(files, relativeNames) {
     }
     await pollTasks();
     if (!taskId && err.name !== "AbortError") {
-      const error = err.code === "no_space" ? withErrorPath(err.message, target, list.length, rels[0]) : err.message;
+      const error = err.code === "no_space" ? withErrorPath(err.message, target, list.length, first) : err.message;
       const message = t("uploadFailed", { error });
       setStatus(message);
       alert(message);
@@ -3813,7 +3734,7 @@ async function uploadFiles(files, relativeNames) {
     uploadXhr = null;
     uploadFilesEl.value = "";
     uploadFolderEl.value = "";
-    if (!trackedTask) setBusy(false);
+    if (!taskId) hideTaskOverlay();
   }
 }
 
@@ -3913,16 +3834,20 @@ function setupDropUpload() {
   });
 }
 
-function actionUploadFiles() {
-  if (busy || loadingPath) return;
+function chooseUpload(input) {
+  if (backgroundInteractionLocked()) return;
   uploadMenuEl.classList.remove("open");
-  uploadFilesEl.click();
+  input.value = "";
+  // Older pickers only return focus when dismissed without a selection.
+  if (!("oncancel" in input)) window.addEventListener("focus", finishUploadPicker, { once: true });
+  // Dispatch the native click before the shell starts blocking clicks.
+  input.click();
+  showContentLoading("");
 }
 
-function actionUploadFolder() {
-  if (busy || loadingPath) return;
-  uploadMenuEl.classList.remove("open");
-  uploadFolderEl.click();
+function finishUploadPicker() {
+  window.removeEventListener("focus", finishUploadPicker);
+  if (!busy && !loadingPath && !contentLoadingEl.hidden) hideContentLoading();
 }
 
 function toggleUploadMenu() {
@@ -3981,11 +3906,16 @@ pasteBtn.addEventListener("click", actionPaste);
 installPkgBtn.addEventListener("click", actionInstallSelectedPkgs);
 extractBtn.addEventListener("click", actionExtractSelected);
 clearClipboardBtn.addEventListener("click", cancelSelection);
-uploadBtn.addEventListener("click", actionUploadFiles);
+uploadBtn.addEventListener("click", () => chooseUpload(uploadFilesEl));
 uploadMenuBtn.addEventListener("click", toggleUploadMenu);
-uploadFolderBtn.addEventListener("click", actionUploadFolder);
-uploadFilesEl.addEventListener("change", () => uploadFiles(uploadFilesEl.files));
-uploadFolderEl.addEventListener("change", () => uploadFiles(uploadFolderEl.files));
+uploadFolderBtn.addEventListener("click", () => chooseUpload(uploadFolderEl));
+for (const input of [uploadFilesEl, uploadFolderEl]) {
+  input.addEventListener("cancel", finishUploadPicker);
+  input.addEventListener("change", () => {
+    finishUploadPicker();
+    uploadFiles(input.files);
+  });
+}
 if (!isPlayStationBrowser()) setupDropUpload();
 exitBtn.addEventListener("click", actionExit);
 fullscreenBtn.addEventListener("click", actionFullscreen);

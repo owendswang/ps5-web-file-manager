@@ -1596,16 +1596,6 @@ input[type="checkbox"] {
   position: relative;
 }
 
-.task-head.has-amount {
-  justify-content: space-between;
-}
-
-.task-amount {
-  min-width: 160px;
-  white-space: nowrap;
-  text-align: right;
-}
-
 .task-name,
 .task-current {
   min-width: 0;
