@@ -515,7 +515,7 @@ function displayName(item) {
 }
 
 function displayPath(path) {
-  if (isRemotePath(path) && !isSmbPath(path)) {
+  if (isEncodedRemotePath(path)) {
     try { return decodeURIComponent(path); } catch (err) {}
   }
   return decodeFsText(path);
@@ -800,19 +800,28 @@ function saveArchivePassword(password) {
 }
 
 function historyPath() {
-  const hash = window.location.hash || "";
-  if (hash.length <= 1) return "";
-  try {
-    const path = decodeURIComponent(hash.slice(1));
-    return browsePath(path);
-  } catch (err) {
-    return "";
+  let path = window.location.hash.slice(1);
+  if (!path) return "";
+  if (path[0] === "/" || isSmbPath(path)) {
+    path = path.replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   }
+  return browsePath(path) || "/data";
+}
+
+function escapePathByte(character) {
+  const code = character.charCodeAt(0);
+  return code > 255 ? encodeURIComponent(character) : "%" + code.toString(16).toUpperCase().padStart(2, "0");
+}
+
+function historyHash(path) {
+  // Local and SMB paths carry one character per filesystem byte in API JSON.
+  // FTP and WebDAV already have escaped components, including FTP's leading %2F.
+  return "#" + (isEncodedRemotePath(path) ? path : path.replace(/[^\w.~:/-]/gu, escapePathByte));
 }
 
 function writeHistoryPath(path, replace, allowDuplicate) {
   if (!window.history || !history.pushState) return;
-  const hash = "#" + encodeURIComponent(path || "/");
+  const hash = historyHash(path || "/");
   if (!allowDuplicate && window.location.hash === hash) return;
   const depth = (history.state && history.state.wfmDepth) || 0;
   const state = { path: path || "/", wfmDepth: depth };
@@ -1158,6 +1167,10 @@ function isRemotePath(path) {
   return /^(?:smb|ftp|webdav|dav|http):\/\//.test(path);
 }
 
+function isEncodedRemotePath(path) {
+  return isRemotePath(path) && !isSmbPath(path);
+}
+
 function isNtfsPath(path) {
   return /^\/mnt\/ntfs\d+p\d+(?:\/|$)/.test(path);
 }
@@ -1489,7 +1502,7 @@ async function actionFavorite(item) {
   setPathActionBusy(true);
   let savedPath;
   try {
-    let address = isSmbPath(item.path) || !isRemotePath(item.path) ? displayPath(item.path) : item.path;
+    let address = isEncodedRemotePath(item.path) ? item.path : displayPath(item.path);
     let password = "";
     if (isRemotePath(item.path)) {
       await ensureRemotePaths({ path: item.path });
@@ -1617,9 +1630,8 @@ function selectedEntries() {
 }
 
 function pathJoin(dir, name) {
-  if (isRemotePath(dir) && !isSmbPath(dir)) {
-    name = encodeURIComponent(decodeFsText(name)).replace(/[!'()*]/g, character =>
-      "%" + character.charCodeAt(0).toString(16).toUpperCase());
+  if (isEncodedRemotePath(dir)) {
+    name = encodeURIComponent(decodeFsText(name)).replace(/[!'()*]/g, escapePathByte);
   }
   return dir === "/" ? "/" + name : dir.replace(/\/+$/, "") + "/" + name;
 }
@@ -3933,7 +3945,7 @@ async function actionFullscreen() {
     await apiForm("/api/browser/layout", {
       restore: restore ? "1" : "0",
       lang: document.documentElement.lang,
-      hash: "#" + encodeURIComponent(cwd)
+      hash: historyHash(cwd)
     });
   } catch (err) {
     showActionFailed(t(restore ? "restoreWindow" : "fullscreen"), err.message);
