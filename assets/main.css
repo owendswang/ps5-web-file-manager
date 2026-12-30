@@ -329,57 +329,34 @@ body {
 .tool-right {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex: none;
+  white-space: nowrap;
 }
 
 .toolbar {
   position: relative;
   z-index: 2;
-  flex: 0 0 auto;
-  height: auto;
-  min-height: 84px;
   justify-content: space-between;
-  padding: 15px 18px 0;
+  padding: 15px 18px;
   background: #15191e;
   border-bottom: 1px solid #2d343d;
   /* Cover rounding gaps above the sticky table header at fractional zoom. */
   box-shadow: 0 1px #171c22;
-  overflow: visible;
+  overflow-x: auto;
 }
 
-.tool-left {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.toolbar .tool-left,
-.toolbar .tool-right {
-  min-height: 54px;
-  flex-wrap: wrap;
-}
-
-.tool-left > *,
-.tool-right > * {
-  margin: 0 12px 15px 0;
+.tool-left > * {
+  margin-right: 12px;
 }
 
 .tool-right > * {
-  margin-right: 0;
   margin-left: 12px;
 }
 
-.tool-right {
-  justify-content: flex-end;
-  flex: 1 1 auto;
-}
-
 .split-button {
-  position: relative;
   display: inline-flex;
-  align-items: stretch;
   height: 54px;
   min-height: 54px;
-  margin-bottom: 15px;
 }
 
 .split-button .split-main {
@@ -410,25 +387,14 @@ body {
 }
 
 .split-menu {
-  position: absolute;
-  top: 100%;
-  right: 0;
+  position: fixed;
   z-index: 40;
-  display: none;
-  min-width: 150px;
   padding-top: 6px;
 }
 
 .split-menu button {
-  width: 100%;
   min-width: 150px;
-  margin: 0;
   white-space: nowrap;
-}
-
-.split-button:hover .split-menu,
-.split-button.open .split-menu {
-  display: block;
 }
 
 button,
@@ -582,6 +548,7 @@ button.install-action:hover:not(:disabled) {
 }
 
 /* PS5 cursor navigation also targets scrollable containers behind overlays. */
+.shell.modal-open .toolbar,
 .shell.modal-open .content {
   overflow: hidden;
 }
@@ -1846,31 +1813,15 @@ input[type="checkbox"] {
   }
 
   .toolbar {
-    min-height: 0;
-    padding: 8px 8px 0;
+    padding: 8px;
   }
 
-  .toolbar .tool-left,
-  .toolbar .tool-right {
-    min-height: 0;
-  }
-
-  .tool-left,
-  .tool-right {
-    flex: 1 1 100%;
-  }
-
-  .tool-right {
-    justify-content: flex-start;
-  }
-
-  .tool-left > *,
-  .tool-right > * {
-    margin: 0 8px 8px 0;
+  .tool-left > * {
+    margin-right: 8px;
   }
 
   .tool-right > * {
-    margin-left: 0;
+    margin-left: 8px;
   }
 
   button,
@@ -1886,7 +1837,6 @@ input[type="checkbox"] {
   .split-button {
     height: 40px;
     min-height: 40px;
-    margin-bottom: 8px;
   }
 
   .split-button .split-main {
@@ -1899,7 +1849,6 @@ input[type="checkbox"] {
   }
 
   .split-menu {
-    min-width: 126px;
     padding-top: 4px;
   }
 

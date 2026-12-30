@@ -108,6 +108,7 @@ const extractBtn = document.getElementById("extractBtn");
 const clearClipboardBtn = document.getElementById("clearClipboardBtn");
 const refreshBtn = document.getElementById("refreshBtn");
 const uploadMenuEl = document.getElementById("uploadMenu");
+const uploadOptionsEl = document.getElementById("uploadOptions");
 const uploadBtn = document.getElementById("uploadBtn");
 const uploadMenuBtn = document.getElementById("uploadMenuBtn");
 const uploadFolderBtn = document.getElementById("uploadFolderBtn");
@@ -2437,6 +2438,7 @@ function updateButtons() {
   uploadBtn.disabled = locked;
   uploadMenuBtn.disabled = locked;
   uploadFolderBtn.disabled = locked;
+  if (locked && !uploadOptionsEl.hidden) setUploadMenu(false);
   document.getElementById("mkdirBtn").disabled = locked;
   newTextBtn.disabled = locked;
   const virtualStorage = isVirtualStoragePath(cwd);
@@ -3836,7 +3838,7 @@ function setupDropUpload() {
 
 function chooseUpload(input) {
   if (backgroundInteractionLocked()) return;
-  uploadMenuEl.classList.remove("open");
+  setUploadMenu(false);
   input.value = "";
   // Older pickers only return focus when dismissed without a selection.
   if (!("oncancel" in input)) window.addEventListener("focus", finishUploadPicker, { once: true });
@@ -3850,9 +3852,22 @@ function finishUploadPicker() {
   if (!busy && !loadingPath && !contentLoadingEl.hidden) hideContentLoading();
 }
 
-function toggleUploadMenu() {
-  if (busy || loadingPath) return;
-  uploadMenuEl.classList.toggle("open");
+// Keep the menu outside the horizontally scrolling toolbar so Safari cannot clip it.
+let uploadMenuPinned = false;
+function setUploadMenu(open, pin = open) {
+  uploadMenuPinned = pin;
+  uploadOptionsEl.hidden = !open;
+  uploadMenuBtn.setAttribute("aria-expanded", String(open));
+  if (open) positionUploadMenu();
+}
+
+function positionUploadMenu() {
+  if (uploadOptionsEl.hidden) return;
+  const rect = uploadMenuBtn.getBoundingClientRect();
+  if (rect.right <= 0 || rect.left >= window.innerWidth) return setUploadMenu(false);
+  const width = uploadOptionsEl.offsetWidth;
+  uploadOptionsEl.style.left = Math.max(8, Math.min(rect.right, window.innerWidth - 8) - width) + "px";
+  uploadOptionsEl.style.top = rect.bottom + "px";
 }
 
 function browserIsFullscreen() {
@@ -3907,7 +3922,7 @@ installPkgBtn.addEventListener("click", actionInstallSelectedPkgs);
 extractBtn.addEventListener("click", actionExtractSelected);
 clearClipboardBtn.addEventListener("click", cancelSelection);
 uploadBtn.addEventListener("click", () => chooseUpload(uploadFilesEl));
-uploadMenuBtn.addEventListener("click", toggleUploadMenu);
+uploadMenuBtn.addEventListener("click", () => setUploadMenu(!uploadMenuPinned));
 uploadFolderBtn.addEventListener("click", () => chooseUpload(uploadFolderEl));
 for (const input of [uploadFilesEl, uploadFolderEl]) {
   input.addEventListener("cancel", finishUploadPicker);
@@ -3916,7 +3931,22 @@ for (const input of [uploadFilesEl, uploadFolderEl]) {
     uploadFiles(input.files);
   });
 }
-if (!isPlayStationBrowser()) setupDropUpload();
+if (!isPlayStationBrowser()) {
+  setupDropUpload();
+  document.querySelector(".toolbar").addEventListener("scroll", positionUploadMenu);
+  window.addEventListener("resize", positionUploadMenu);
+  if (window.matchMedia("(hover: hover)").matches) {
+    uploadMenuEl.addEventListener("mouseenter", () => {
+      if (!uploadMenuBtn.disabled && uploadOptionsEl.hidden) setUploadMenu(true, false);
+    });
+    for (const el of [uploadMenuEl, uploadOptionsEl]) {
+      el.addEventListener("mouseleave", event => {
+        if (!uploadMenuPinned && !uploadMenuEl.contains(event.relatedTarget) && !uploadOptionsEl.contains(event.relatedTarget))
+          setUploadMenu(false);
+      });
+    }
+  }
+}
 exitBtn.addEventListener("click", actionExit);
 fullscreenBtn.addEventListener("click", actionFullscreen);
 window.addEventListener("resize", updateFullscreenButton);
@@ -4081,8 +4111,7 @@ window.addEventListener("popstate", event => {
   }
 });
 document.addEventListener("click", event => {
-  if (!uploadMenuEl || uploadMenuEl.contains(event.target)) return;
-  uploadMenuEl.classList.remove("open");
+  if (!uploadOptionsEl.hidden && !uploadMenuEl.contains(event.target)) setUploadMenu(false);
 });
 document.addEventListener("mousedown", () => {
   document.body.classList.remove("keyboard-navigation");

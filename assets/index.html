@@ -60,15 +60,15 @@
         <button id="refreshBtn" data-i18n="refresh"></button>
         <div id="uploadMenu" class="split-button remote-only">
           <button id="uploadBtn" class="split-main" data-i18n="upload"></button>
-          <button id="uploadMenuBtn" class="split-arrow" type="button" aria-label="Upload menu"></button>
-          <div class="split-menu">
-            <button id="uploadFolderBtn" type="button" data-i18n="uploadFolder"></button>
-          </div>
+          <button id="uploadMenuBtn" class="split-arrow" type="button" aria-label="Upload menu" aria-expanded="false" aria-controls="uploadOptions"></button>
         </div>
         <button id="newTextBtn" data-i18n="newText"></button>
         <button id="mkdirBtn" data-i18n="mkdir"></button>
       </div>
     </section>
+    <div id="uploadOptions" class="split-menu" hidden>
+      <button id="uploadFolderBtn" type="button" data-i18n="uploadFolder"></button>
+    </div>
     <input id="uploadFiles" type="file" multiple hidden>
     <input id="uploadFolder" type="file" multiple webkitdirectory hidden>
 
