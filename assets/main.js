@@ -4097,6 +4097,11 @@ if (ps5Shortcuts) {
   window.addEventListener("blur", () => releaseShortcuts());
 }
 
+function isShortcutInput(target) {
+  return target.isContentEditable || /^(SELECT|TEXTAREA)$/.test(target.tagName) ||
+    (target.tagName === "INPUT" && target.type !== "checkbox");
+}
+
 function handlePs5Shortcut(event) {
   const key = ps5Key(event);
   // PS5 can repeat keydown without event.repeat, even after the target changes.
@@ -4119,9 +4124,7 @@ function handlePs5Shortcut(event) {
   }
   if (button.disabled && button !== refreshBtn) return false;
   // Always suppress Triangle's full-page reload, even while Refresh is disabled.
-  if (button !== refreshBtn && (backgroundInteractionLocked() ||
-      /^(SELECT|TEXTAREA)$/.test(event.target.tagName) ||
-      (event.target.tagName === "INPUT" && event.target.type !== "checkbox"))) return false;
+  if (button !== refreshBtn && (backgroundInteractionLocked() || isShortcutInput(event.target))) return false;
   event.preventDefault();
   if (!event.repeat && initLoadingEl.hidden) {
     if (button !== refreshBtn) heldShortcuts.add(key);
@@ -4148,6 +4151,13 @@ function handlePs5Shortcut(event) {
 
 document.addEventListener("keydown", event => {
   if (ps5Shortcuts && event.cancelable && handlePs5Shortcut(event)) return;
+  if (event.key === "Backspace" && !isPlayStationBrowser() && !event.defaultPrevented &&
+      !event.isComposing && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+      !isShortcutInput(event.target)) {
+    event.preventDefault();
+    if (!event.repeat && initLoadingEl.hidden && !historyBlocked()) actionParentDirectory();
+    return;
+  }
   if (listWindow && !isPlayStationBrowser() && !backgroundInteractionLocked()) {
     if ((event.ctrlKey || event.metaKey) && (event.key === "f" || event.key === "F")) {
       // Let native Find search the entire directory on demand.
