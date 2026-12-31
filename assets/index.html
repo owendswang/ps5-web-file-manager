@@ -23,17 +23,26 @@
     }
   </style>
   <link rel="stylesheet" href="/main.css">
+  <link rel="stylesheet" href="/workspace.css">
 </head>
 <body>
   <main class="shell">
+    <aside id="rail">
+      <div class="identity"><span id="mark"></span><div>PS5 <strong>Files</strong><small>Web File Manager</small></div></div>
+      <nav id="locations"></nav>
+      <div id="railBottom"></div>
+    </aside>
     <header class="topbar">
+      <div id="navigation"></div>
       <div class="top-left">
+        <strong id="folderTitle"></strong>
         <div id="path" class="path">/</div>
       </div>
       <div class="top-right">
         <button id="manageSmbBtn" class="space-add" type="button" data-i18n="manageSmb"></button>
         <div id="spaceInfo" class="space-info"></div>
       </div>
+      <label id="quickFind"><input type="search" autocomplete="off"></label>
       <div class="window-actions">
         <button id="fullscreenBtn" class="icon-button fullscreen-button" type="button" aria-label="Fullscreen" hidden></button>
         <button id="exitBtn" class="icon-button power-button" type="button" aria-label="Exit"></button>
@@ -109,6 +118,7 @@
 
     <footer class="status">
       <div id="statusText" class="status-text" data-i18n="ready"></div>
+      <span id="countLabel"></span>
       <button id="versionText" class="version-text" type="button" aria-label="About PS5 Web File Manager"></button>
     </footer>
   </main>
@@ -304,6 +314,7 @@
 
   <div id="initLoading" class="init-loading" aria-hidden="true">Loading...</div>
 
+  <script src="/workspace.js"></script>
   <script src="/main.js"></script>
 </body>
 </html>

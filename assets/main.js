@@ -537,6 +537,7 @@ function renderAddressPath() {
   const path = displayPath(cwd);
   pathEl.title = path;
   renderEndOfPath(pathEl, path);
+  updateWorkspacePath(path);
 }
 
 async function fetchText(path, params) {
@@ -982,6 +983,7 @@ async function refreshSpaces(rescan, mode) {
         item.available === null ? t(unknownCapacity, { name: "" }) :
         t("diskSpace", { name: "", free: formatBytes(item.free, false),
           total: formatBytes(item.total, false) });
+      option.disk = {item, label, suffix: suffix + readOnlySuffix};
       option.textContent = label + suffix + readOnlySuffix;
       if (remote || item.custom || item.read_only) {
         option.spaceName = name;
@@ -1033,6 +1035,7 @@ async function refreshSpaces(rescan, mode) {
       spaceInfoEl.appendChild(value);
       fitSpaceOptions();
     }
+    updateLocations(select);
     renderAddressPath();
     if (previousConnections.some(item => remoteContainsPath(item.path, path)) &&
         !remoteConnections.some(item => remoteContainsPath(item.path, path))) {
@@ -2414,6 +2417,7 @@ function updateSelectionButtons(locked = backgroundInteractionLocked()) {
     setActionAvailability(fileButtons[op], locked, op === "rename" ? items.length !== 1 : !items.length && !canUsePointer);
   }
   const visibleCount = visibleEntries().length;
+  updateWorkspaceCount(visibleCount, items.length, locked);
   selectAllEl.checked = visibleCount > 0 && items.length === visibleCount;
   selectAllEl.indeterminate = items.length > 0 && items.length < visibleCount;
   renderInstallPkgButton(items, locked);
@@ -2879,7 +2883,7 @@ function buildRows(items, start, end) {
     const type = itemType(item);
     const iconImg = createIcon(type.icon);
     iconImg.className = "icon" + (isSpecialDirectory(item) ? " special-folder-icon" : "");
-    nameBtn.appendChild(iconImg);
+    nameBtn.appendChild(type.icon === "folder" ? folderSymbol(iconImg.className) : iconImg);
     nameBtn.appendChild(nameText);
     const nameCell = document.createElement("div");
     nameCell.className = "file-name-cell";
@@ -4383,6 +4387,7 @@ async function init() {
   await loadLanguage();
   initFileTypes();
   applyStaticText();
+  setupWorkspace();
   readSavedSort();
   updateSortHeaders();
   cwd = historyPath() || readSavedPath();
