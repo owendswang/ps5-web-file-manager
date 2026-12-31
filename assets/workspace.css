@@ -1,0 +1,154 @@
+/* Shared symbols and pointer menu */
+#rail,#navigation,#quickFind,#folderTitle,#countLabel,.toolbar .wsIcon {display:none}
+.wsIcon {width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.blueFolder {position:relative;display:inline-block}
+.blueFolder::before,.blueFolder::after {content:"";position:absolute;left:0;width:100%;border-radius:13% / 18%}
+.blueFolder::before {top:10%;height:76%;background:linear-gradient(#359aff 20%,#d3efff 24%);clip-path:polygon(0 0,39% 0,51% 16%,100% 16%,100% 100%,0 100%)}
+.blueFolder::after {top:33%;height:59%;background:linear-gradient(#88deff,#37a8fc);box-shadow:inset 0 1px #ffffff75,0 2px 3px #00122a25}
+#fileMenu {position:fixed;z-index:8000;padding:5px;width:220px;max-width:95vw;max-height:calc(100vh - 12px);overflow:auto;background:#303138f7;backdrop-filter:blur(24px);border:1px solid #ffffff30;border-radius:13px;box-shadow:0 14px 46px #0006,0 3px 9px #0003}
+#fileMenu button,#rail button,#navigation button {width:100%;height:auto;min-height:34px;min-width:0;padding:7px 10px;display:flex;gap:10px;justify-content:flex-start;text-align:left;background:none;border:none;border-radius:7px;font-size:14px}
+#fileMenu button {font-size:14px}
+#fileMenu .destructive {color:#ff827c}
+#fileMenu button:hover,#fileMenu button:focus-visible {background:#087bfa;color:white;outline:none}
+#fileMenu button:focus:not(:focus-visible) {outline:none}
+#fileMenu hr {margin:4px 8px;border:none;border-top:1px solid #ffffff24}
+@media (min-width:960px) {
+  html:not(.ps5-browser) body {background:radial-gradient(ellipse at 4% 5%,#244f89,transparent 59%),radial-gradient(ellipse at 100% 97%,#453574,transparent 60%),#0b162c;display:grid;place-items:center;color:#f5f5f7;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+  html:not(.ps5-browser) .shell {--rail:224px;position:relative;box-sizing:border-box;width:min(1280px,96vw);height:min(940px,92vh);min-height:0;padding-left:var(--rail);border:1px solid #ffffff30;overflow:hidden;border-radius:21px;background:#1d1e22;box-shadow:0 28px 85px #0006,0 5px 14px #0003}
+  html:not(.ps5-browser) #rail {display:flex;position:absolute;left:0;top:0;bottom:0;width:var(--rail);flex-direction:column;border-right:1px solid #ffffff13;background:linear-gradient(155deg,#303b50,#252831 65%)}
+  .identity {display:flex;gap:13px;align-items:center;padding:24px 20px 20px;font-size:20px;letter-spacing:-.5px;font-weight:600}
+  .identity strong {font-weight:400}
+  .identity small {display:block;font-size:11px;letter-spacing:.1px;font-weight:400;color:#b8c3d6;margin-top:2px}
+  #mark .icon {width:36px;height:36px}
+  #locations {padding:0 11px;overflow:auto;flex:1;min-height:0}
+  #locations h3 {font-size:12px;color:#abb3c3;margin:20px 11px 8px;font-weight:600}
+  #locations button {margin-bottom:4px;padding:10px;align-items:flex-start;border-radius:10px}
+  #locations button span {min-width:0;flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;line-height:20px}
+  #rail .wsIcon {color:#67bcff;margin-top:1px}
+  #rail button:hover,#navigation button:hover {background:#ffffff12}
+  #locations button[aria-current] {background:#116edb;color:white}
+  #locations button[aria-current] * {color:white}
+  #rail small {display:block;font-size:11px;color:#bcc6d6;white-space:normal;line-height:16px}
+  #rail progress {width:100%;height:4px;display:block;appearance:none;margin:9px 0 5px}
+  #rail progress::-webkit-progress-bar {border-radius:4px;background:#ffffff29}
+  #rail progress::-webkit-progress-value {border-radius:4px;background:#6fcaff}
+  #rail [aria-current] progress::-webkit-progress-value {background:white}
+  #railBottom {margin:10px;padding-top:10px;border-top:1px solid #ffffff19}
+  html:not(.ps5-browser) .topbar {padding:0 62px 0 16px;min-height:76px;align-items:center;flex-wrap:nowrap;background:#25262a;border-color:#ffffff0d}
+  html:not(.ps5-browser) .top-left {display:block;margin:0 16px 0 10px}
+  html:not(.ps5-browser) .top-right,html:not(.ps5-browser) #parentBtn,html:not(.ps5-browser) #nameFilterBtn,html:not(.ps5-browser) .row-tools {display:none}
+  html:not(.ps5-browser) #navigation,html:not(.ps5-browser) #quickFind {display:flex}
+  #navigation button {width:33px;justify-content:center;padding:0;background:#ffffff0a}
+  #navigation span {display:none}
+  html:not(.ps5-browser) #folderTitle {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:20px;font-weight:600}
+  html:not(.ps5-browser) .path {font-family:inherit;font-size:13px;line-height:20px;color:#afb4bf}
+  #quickFind {color:#a8acb6;background:#17181c;border:1px solid #ffffff1c;align-items:center;width:clamp(180px,19vw,270px);border-radius:10px;padding:0 10px;gap:7px}
+  #quickFind:focus-within {box-shadow:0 0 0 2px #298fff}
+  #quickFind input {width:100%;min-width:0;font:inherit;color:white;height:34px;background:none;border:none;outline:none;color-scheme:dark}
+  #quickFind input::placeholder {color:#a1a6b2}
+  html:not(.ps5-browser) #exitBtn {border:none;background:transparent;opacity:.8}
+  html:not(.ps5-browser) #exitBtn:hover {background:#a43237}
+  html:not(.ps5-browser) .toolbar {padding:10px 17px;gap:8px;background:#25262a;border-color:#ffffff14;box-shadow:none;flex-wrap:wrap}
+  html:not(.ps5-browser) .toolbar button, html:not(.ps5-browser) .split-button {min-width:0;height:34px;min-height:34px;margin:0;font-size:13px}
+  html:not(.ps5-browser) .toolbar button {background:#ffffff0b;border:1px solid #ffffff0e;padding:0 10px;gap:6px}
+  html:not(.ps5-browser) .tool-left,html:not(.ps5-browser) .tool-right {gap:6px;flex-wrap:wrap;flex:0 1 auto}
+  html:not(.ps5-browser) .tool-right {margin-left:auto}
+  html:not(.ps5-browser) .toolbar .wsIcon {display:inline-block}
+  html:not(.ps5-browser) #renameBtn {display:inline-flex}
+  html:not(.ps5-browser) #deleteBtn {color:#ff8985}
+  html:not(.ps5-browser) #uploadBtn,html:not(.ps5-browser) #uploadMenuBtn,html:not(.ps5-browser) #pasteBtn {background:#0879ec;border-color:#ffffff19}
+  html:not(.ps5-browser) #uploadMenuBtn {width:27px;padding:0}
+  html:not(.ps5-browser) #refreshBtn {font-size:0;gap:0}
+  html:not(.ps5-browser) #pasteBtn {max-width:42vw}
+  html:not(.ps5-browser) .toolbar button:hover:not(:disabled) {background:#41444e;filter:brightness(1.13)}
+  html:not(.ps5-browser) table {min-width:0}
+  html:not(.ps5-browser) th,html:not(.ps5-browser) td {font-size:14px;line-height:20px;padding:0 10px;border-color:#ffffff0c;color:#c3c7d2}
+  html:not(.ps5-browser) th {background:#212226;height:36px;font-size:12px;font-weight:500}
+  html:not(.ps5-browser) .name-head {min-height:36px;height:36px}
+  html:not(.ps5-browser) .name-heading {min-width:0;padding:0}
+  html:not(.ps5-browser) .select-col,html:not(.ps5-browser) .select-cell {width:42px;padding:0}
+  html:not(.ps5-browser) table input {width:16px;height:16px;accent-color:#087df5}
+  html:not(.ps5-browser) .size-col {width:108px}
+  html:not(.ps5-browser) .time-col {width:182px}
+  html:not(.ps5-browser) .mode-col,html:not(.ps5-browser) .type-col {width:90px}
+  html:not(.ps5-browser) .content button,html:not(.ps5-browser) tbody .select-hit {height:48px;min-height:48px;font-size:14px;min-width:0;padding:0}
+  html:not(.ps5-browser) thead .select-hit {height:36px;min-height:36px}
+  html:not(.ps5-browser) .content .mode-action {color:#adb6c7}
+  html:not(.ps5-browser) .row-action {font-weight:500}
+  html:not(.ps5-browser) .row-action .icon {width:25px;height:25px;flex-basis:25px;margin-right:11px}
+  html:not(.ps5-browser) tr:nth-child(even):not(.selected):not(.hovered):not(.focused) {background:#ffffff04}
+  html:not(.ps5-browser) tbody tr[data-path]:hover,html:not(.ps5-browser) tr.focused {background:#30333b!important}
+  html:not(.ps5-browser) tbody tr.selected,html:not(.ps5-browser) tbody tr.selected:hover {background:#194d88!important}
+  html:not(.ps5-browser) tr.selected td {color:#fff}
+  html:not(.ps5-browser) .shell button:focus:not(:focus-visible) {outline:none}
+  html:not(.ps5-browser) .status {font-size:12px;height:36px;min-height:36px;line-height:36px;background:#242529;border-color:#ffffff12;gap:15px}
+  html:not(.ps5-browser) #countLabel {display:block;margin-left:auto;white-space:nowrap}
+  html:not(.ps5-browser) .status-text {margin-right:auto;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  html:not(.ps5-browser) .version-text {color:#aab0bb;border-color:#ffffff18}
+}
+@media (min-width:960px) and (max-width:1230px) {
+  html:not(.ps5-browser) .shell {--rail:196px}
+  html:not(.ps5-browser) .toolbar .tool-left button:not(#pasteBtn):not(#clearClipboardBtn):has(svg) {font-size:0;gap:0}
+  html:not(.ps5-browser) .type-col {display:none}
+}
+@media (min-width:960px) and (max-height:640px) {
+  html:not(.ps5-browser) .shell {height:99vh}
+}
+/* Television layout keeps the original controller bindings and virtual rows. */
+.ps5-browser body {background:#10141f;color:#f7f9ff}
+.ps5-browser .topbar,.ps5-browser .toolbar,.ps5-browser .status {background:#192234;border-color:#344158}
+.ps5-browser .path {color:#fff;font-family:inherit;font-weight:600;font-size:25px}
+.ps5-browser .toolbar {padding:12px 18px;flex-wrap:wrap;gap:8px}
+.ps5-browser .tool-left,.ps5-browser .tool-right {flex-wrap:wrap;gap:6px;flex-shrink:1}
+.ps5-browser .toolbar button {border-radius:13px;background:#29364d;border:1px solid #44516a;padding:0 14px;margin:0;font-size:21px}
+.ps5-browser .toolbar .danger {background:#542634}
+.ps5-browser table {min-width:0}
+.ps5-browser th {background:#131b2a;color:#d1dcf3}
+.ps5-browser td,.ps5-browser th {border-color:#ffffff14;font-size:22px}
+.ps5-browser .row-action {font-size:24px;font-weight:500}
+.ps5-browser tr.hovered,.ps5-browser tr.focused,.ps5-browser tr[data-path]:hover {background:#254975;box-shadow:inset 5px 0 #86ceff}
+.ps5-browser tr.selected {background:#135eb5}
+.ps5-browser button:focus,.ps5-browser .shell button:hover:not(:disabled) {outline:3px solid #9ad9ff;outline-offset:-3px}
+.ps5-browser .status {color:#d4dcef}
+@media(max-width:1500px) {
+  .ps5-browser .type-col {display:none}
+  .ps5-browser .row-tools .row-tool:not([data-action="favorite"]) {display:none}
+  .ps5-browser #renameBtn {display:inline-flex}
+  .ps5-browser .time-col {width:260px}
+}
+@media(max-width:1199px) {
+  .ps5-browser .time-col {display:none}
+}
+@media(max-width:900px) {
+  .ps5-browser .mode-col {display:none}
+}
+
+@media(min-width:960px) {
+  html:not(.ps5-browser) tbody tr[data-path] {height:49px}
+  html:not(.ps5-browser) thead tr {height:36px}
+  html:not(.ps5-browser) .list-spacer td {padding:0;border:none}
+  html:not(.ps5-browser) .content td.name-col {padding:0 10px}
+  html:not(.ps5-browser) .content td.size-col {padding-right:18px}
+  html:not(.ps5-browser) .content td.mode-col {padding:0}
+  html:not(.ps5-browser) .content .select-hit input {border-radius:5px}
+  html:not(.ps5-browser) .toolbar button:disabled {opacity:.62}
+}
+.shell .select-hit input {
+  appearance:none;-webkit-appearance:none;display:grid;place-items:center;
+  background:#ffffff08;border:1px solid #ffffff59;border-radius:9px;
+}
+.shell .select-hit input:checked,.shell .select-hit input:indeterminate {background:#0880ff;border-color:#7ec2ff}
+.select-hit input:checked::before {content:"";width:28%;height:54%;transform:translateY(-9%) rotate(45deg);border:solid white;border-width:0 2px 2px 0}
+.select-hit input:indeterminate::before {content:"";width:60%;height:2px;background:white}
+.ps5-browser .top-left .blueFolder {margin-right:15px}
+.ps5-browser .topbar {background:linear-gradient(110deg,#1b3457,#182234);min-height:72px;align-items:center}
+.ps5-browser .top-left {margin-top:0;align-items:center}
+.ps5-browser .top-right {padding-right:112px}
+.ps5-browser .window-actions button {height:42px;width:42px;min-width:42px;min-height:42px;border-radius:14px}
+.ps5-browser .power-button::after {top:11px}
+.ps5-browser .top-right .space-add,.ps5-browser .space-select {min-height:42px;border-radius:12px}
+.ps5-browser .toolbar {background:#182234}
+.ps5-browser .content tr.selected:hover {background:#105ba6}
+.ps5-browser .content tr.hovered .name-text {color:#fff}
+.ps5-browser .select-hit input:checked::before {border-width:0 3px 3px 0}
+.ps5-browser .space-info {height:42px}
